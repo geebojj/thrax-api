@@ -1,0 +1,223 @@
+"""Async Gemini REST client for structured paper proofreading."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_MAX_RETRY_AFTER_S = 60.0
+
+_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "summary": {"type": "STRING"},
+        "issues": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "original": {"type": "STRING"},
+                    "suggestion": {"type": "STRING"},
+                    "category": {
+                        "type": "STRING",
+                        "enum": ["grammar", "spelling", "punctuation", "clarity", "academic_tone", "consistency"],
+                    },
+                    "severity": {"type": "STRING", "enum": ["error", "warning", "suggestion"]},
+                    "reason": {"type": "STRING"},
+                },
+                "required": ["original", "suggestion", "category", "severity", "reason"],
+            },
+        },
+    },
+    "required": ["summary", "issues"],
+}
+
+
+class GeminiError(RuntimeError):
+    """Raised when the Gemini API returns an error or invalid payload."""
+
+
+class GeminiTransientError(GeminiError):
+    """Raised on transient rate-limit, overload, or transport errors eligible for fallback."""
+
+
+def _build_prompt(
+    chunk: str,
+    fmt: str,
+    dialect: str,
+    focus: str,
+    idx: int,
+    total: int,
+    style_rules: str | None = None,
+    ignore_terms: list[str] | None = None,
+) -> str:
+    latex_note = (
+        "Ignore LaTeX commands, macros, \\cite{...}, \\ref{...}, and math ($...$) syntax; "
+        "only proofread the surrounding prose."
+        if fmt == "tex"
+        else "Preserve markdown/formatting syntax if present; focus only on prose."
+    )
+    extra_sections: list[str] = []
+    if style_rules and style_rules.strip():
+        extra_sections.append(f"Custom style rules:\n{style_rules.strip()}")
+    cleaned_terms = [t.strip() for t in (ignore_terms or []) if t.strip()]
+    if cleaned_terms:
+        extra_sections.append(f"Do not flag or alter these protected terms: {', '.join(cleaned_terms)}")
+    extras = ("\n" + "\n".join(extra_sections) + "\n") if extra_sections else "\n"
+    return (
+        f"You are an expert academic paper proofreader.\n"
+        f"Format: {fmt} | Dialect: {dialect} | Focus: {focus} | Chunk: {idx}/{total}\n"
+        f"{latex_note}"
+        f"{extras}"
+        f"Return only genuine issues with exact verbatim 'original' snippets from the text "
+        f"(include 3-8 surrounding words if a short word appears multiple times), "
+        f"concise 'suggestion' replacements, and brief 'reason' explanations. "
+        f"Do not invent issues if a passage is already correct.\n\n"
+        f"TEXT:\n{chunk}"
+    )
+
+
+def _retry_delay_s(resp: httpx.Response | None, attempt: int, base_delay_s: float) -> float:
+    """Compute retry wait seconds, honoring numeric Retry-After headers."""
+    if resp is not None:
+        raw = resp.headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return max(0.0, min(float(raw.strip()), _MAX_RETRY_AFTER_S))
+            except ValueError:
+                pass
+    return base_delay_s * (2**attempt)
+
+
+async def proofread_chunk(
+    client: httpx.AsyncClient,
+    *,
+    api_key: str,
+    model: str,
+    chunk: str,
+    fmt: str,
+    dialect: str,
+    focus: str,
+    idx: int,
+    total: int,
+    style_rules: str | None = None,
+    ignore_terms: list[str] | None = None,
+    max_retries: int = 3,
+    retry_base_delay_s: float = 1.0,
+) -> dict[str, Any]:
+    """Send one text chunk to Gemini with retry on 429/5xx and return parsed JSON issues."""
+    url = f"{GEMINI_BASE_URL}/{model}:generateContent"
+    prompt = _build_prompt(
+        chunk, fmt, dialect, focus, idx, total, style_rules=style_rules, ignore_terms=ignore_terms
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "responseSchema": _RESPONSE_SCHEMA,
+        },
+    }
+    resp: httpx.Response | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = await client.post(url, params={"key": api_key}, json=payload, timeout=60.0)
+        except httpx.RequestError as exc:
+            if attempt >= max_retries:
+                detail = str(exc) or type(exc).__name__
+                raise GeminiTransientError(f"Gemini request failed ({type(exc).__name__}): {detail}") from exc
+            await asyncio.sleep(_retry_delay_s(None, attempt, retry_base_delay_s))
+            continue
+
+        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
+            await asyncio.sleep(_retry_delay_s(resp, attempt, retry_base_delay_s))
+            continue
+        break
+
+    assert resp is not None
+    if resp.status_code >= 400:
+        detail = resp.text[:400]
+        err_cls = GeminiTransientError if resp.status_code in _RETRYABLE_STATUS_CODES else GeminiError
+        raise err_cls(f"Gemini API error ({resp.status_code}): {detail}")
+
+    data = resp.json()
+    try:
+        raw_json = data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(raw_json)
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+        raise GeminiError("Unexpected response format from Gemini API.") from exc
+
+    return {
+        "summary": str(parsed.get("summary", "")).strip(),
+        "issues": parsed.get("issues", []),
+    }
+
+
+async def proofread_chunks(
+    chunks: list[str],
+    *,
+    api_key: str,
+    model: str,
+    fmt: str,
+    dialect: str,
+    focus: str,
+    style_rules: str | None = None,
+    ignore_terms: list[str] | None = None,
+    fallback_model: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    chunk_delay_s: float = 0.4,
+    max_retries: int = 3,
+    retry_base_delay_s: float = 1.0,
+) -> dict[str, Any]:
+    """Proofread all chunks sequentially (gentle on free-tier RPM) and merge results."""
+    all_issues: list[dict[str, Any]] = []
+    summaries: list[str] = []
+    total = len(chunks)
+    ignored_set = {t.strip().lower() for t in (ignore_terms or []) if t.strip()}
+    active_model = model
+    fallback = (fallback_model or "").strip() or None
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        for idx, chunk in enumerate(chunks, start=1):
+            call_kwargs = dict(
+                api_key=api_key,
+                chunk=chunk,
+                fmt=fmt,
+                dialect=dialect,
+                focus=focus,
+                idx=idx,
+                total=total,
+                style_rules=style_rules,
+                ignore_terms=ignore_terms,
+                max_retries=max_retries,
+                retry_base_delay_s=retry_base_delay_s,
+            )
+            try:
+                result = await proofread_chunk(client, model=active_model, **call_kwargs)
+            except GeminiTransientError:
+                if not fallback or active_model == fallback:
+                    raise
+                active_model = fallback
+                result = await proofread_chunk(client, model=active_model, **call_kwargs)
+            if result["summary"]:
+                summaries.append(result["summary"])
+            for issue in result["issues"]:
+                if str(issue.get("original", "")).strip().lower() in ignored_set:
+                    continue
+                issue["chunk"] = idx
+                all_issues.append(issue)
+            if idx < total and chunk_delay_s > 0:
+                await asyncio.sleep(chunk_delay_s)
+
+    return {
+        "model_used": active_model,
+        "chunks_processed": total,
+        "issue_count": len(all_issues),
+        "summary": " ".join(summaries),
+        "issues": all_issues,
+    }

@@ -1,0 +1,575 @@
+"""Unit and endpoint tests for the private proofread API."""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from app import gemini_client, main
+from app.extractors import chunk_text, extract_text
+from cli import proofread as proofread_cli
+
+
+def _make_docx_bytes(paragraphs: list[str]) -> bytes:
+    body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs)
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{body}</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
+
+
+def _make_pdf_bytes(text: str) -> bytes:
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})}
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode("latin-1"))
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def test_extract_formats():
+    assert extract_text("notes.txt", b"Hello world.") == ("txt", "Hello world.")
+    assert extract_text("paper.md", b"# Intro\n\nBody text.") == ("md", "# Intro\n\nBody text.")
+
+    tex = b"Results show 50\\% gain. % hidden comment\nNext line."
+    fmt, parsed_tex = extract_text("main.tex", tex)
+    assert fmt == "tex"
+    assert "hidden comment" not in parsed_tex
+    assert "50\\% gain." in parsed_tex
+
+    docx_bytes = _make_docx_bytes(["First paragraph.", "Second paragraph."])
+    assert extract_text("draft.docx", docx_bytes) == ("docx", "First paragraph.\n\nSecond paragraph.")
+
+    pdf_bytes = _make_pdf_bytes("Hello PDF paper.")
+    assert extract_text("paper.pdf", pdf_bytes) == ("pdf", "Hello PDF paper.")
+
+
+def test_extract_rejects_unsupported_and_empty():
+    with pytest.raises(ValueError, match="Unsupported"):
+        extract_text("paper.exe", b"MZ")
+    with pytest.raises(ValueError, match="Invalid .pdf"):
+        extract_text("broken.pdf", b"not-a-pdf")
+    with pytest.raises(ValueError, match="no readable text"):
+        extract_text("empty.txt", b"   \n ")
+
+
+def test_chunk_text_splits_on_paragraphs():
+    text = "Para one.\n\nPara two.\n\nPara three."
+    chunks = chunk_text(text, max_chars=20)
+    assert chunks == ["Para one.\n\nPara two.", "Para three."]
+
+
+def test_auth_and_endpoints_with_mocked_gemini(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+
+    async def fake_proofread_chunks(chunks, **kwargs):
+        return {
+            "chunks_processed": len(chunks),
+            "issue_count": 1,
+            "summary": "Minor grammar fix.",
+            "issues": [
+                {
+                    "original": "were conducted",
+                    "suggestion": "was conducted",
+                    "category": "grammar",
+                    "severity": "error",
+                    "reason": "Singular subject requires 'was'.",
+                    "chunk": 1,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(main, "proofread_chunks", fake_proofread_chunks)
+    client = TestClient(main.app)
+
+    # Web UI & Health work without token
+    ui_resp = client.get("/")
+    assert ui_resp.status_code == 200
+    assert "Thrax API" in ui_resp.text
+    assert client.get("/health").status_code == 200
+
+    # Missing or wrong token rejected
+    assert client.post("/v1/proofread", json={"text": "Test"}).status_code == 401
+    assert (
+        client.post(
+            "/v1/proofread",
+            headers={"Authorization": "Bearer wrong"},
+            json={"text": "Test"},
+        ).status_code
+        == 401
+    )
+
+    # Valid text proofread
+    resp = client.post(
+        "/v1/proofread",
+        headers={"Authorization": "Bearer secret-token"},
+        json={"text": "The experiment were conducted well.", "format": "plain"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["issue_count"] == 1
+    assert data["issues"][0]["suggestion"] == "was conducted"
+
+    # Valid .docx upload
+    docx_bytes = _make_docx_bytes(["The experiment were conducted well."])
+    file_resp = client.post(
+        "/v1/proofread/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("paper.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        data={"dialect": "en-US", "focus": "academic"},
+    )
+    assert file_resp.status_code == 200
+    file_data = file_resp.json()
+    assert file_data["filename"] == "paper.docx"
+    assert file_data["format"] == "docx"
+
+
+def test_file_size_limit_enforced(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("MAX_FILE_MB", "1")
+    client = TestClient(main.app)
+
+    oversized = b"a" * (1024 * 1024 + 5)
+    resp = client.post(
+        "/v1/proofread/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("huge.txt", oversized, "text/plain")},
+    )
+    assert resp.status_code == 413
+
+
+@pytest.mark.anyio
+async def test_gemini_client_parses_mock_http_response():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["key"] == "fake-key"
+        body = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "summary": "Clean overall.",
+                                        "issues": [
+                                            {
+                                                "original": "teh",
+                                                "suggestion": "the",
+                                                "category": "spelling",
+                                                "severity": "error",
+                                                "reason": "Typo.",
+                                            }
+                                        ],
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        return httpx.Response(200, json=body)
+
+    transport = httpx.MockTransport(handler)
+    res = await gemini_client.proofread_chunks(
+        ["teh paper"],
+        api_key="fake-key",
+        model="gemini-2.5-flash",
+        fmt="txt",
+        dialect="en-US",
+        focus="academic",
+        transport=transport,
+        chunk_delay_s=0.0,
+    )
+    assert res["issue_count"] == 1
+    assert res["issues"][0]["suggestion"] == "the"
+
+
+@pytest.mark.anyio
+async def test_gemini_client_retries_429_and_503(monkeypatch: pytest.MonkeyPatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(gemini_client.asyncio, "sleep", fake_sleep)
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "2.5"}, text="rate limited")
+        if attempts == 2:
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"summary": "OK", "issues": []})}]}}
+                ]
+            },
+        )
+
+    res = await gemini_client.proofread_chunks(
+        ["clean text"],
+        api_key="fake-key",
+        model="gemini-2.5-flash",
+        fmt="txt",
+        dialect="en-US",
+        focus="academic",
+        transport=httpx.MockTransport(handler),
+        chunk_delay_s=0.0,
+        max_retries=3,
+        retry_base_delay_s=1.0,
+    )
+    assert attempts == 3
+    assert sleeps == [2.5, 2.0]
+    assert res["issue_count"] == 0
+
+
+@pytest.mark.anyio
+async def test_gemini_client_does_not_retry_400_and_raises_after_exhaustion(monkeypatch: pytest.MonkeyPatch):
+    async def fake_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(gemini_client.asyncio, "sleep", fake_sleep)
+
+    bad_attempts = 0
+
+    def bad_request_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal bad_attempts
+        bad_attempts += 1
+        return httpx.Response(400, text="bad request")
+
+    with pytest.raises(gemini_client.GeminiError, match="400"):
+        await gemini_client.proofread_chunks(
+            ["text"],
+            api_key="fake-key",
+            model="gemini-2.5-flash",
+            fmt="txt",
+            dialect="en-US",
+            focus="academic",
+            transport=httpx.MockTransport(bad_request_handler),
+            chunk_delay_s=0.0,
+            max_retries=3,
+        )
+    assert bad_attempts == 1
+
+    exhaust_attempts = 0
+
+    def always_429_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal exhaust_attempts
+        exhaust_attempts += 1
+        return httpx.Response(429, text="quota exceeded")
+
+    with pytest.raises(gemini_client.GeminiError, match="429"):
+        await gemini_client.proofread_chunks(
+            ["text"],
+            api_key="fake-key",
+            model="gemini-2.5-flash",
+            fmt="txt",
+            dialect="en-US",
+            focus="academic",
+            transport=httpx.MockTransport(always_429_handler),
+            chunk_delay_s=0.0,
+            max_retries=2,
+        )
+    assert exhaust_attempts == 3
+
+
+@pytest.mark.anyio
+async def test_style_rules_and_ignore_terms_prompt_and_filtering():
+    captured_prompt = ""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal captured_prompt
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_prompt = payload["contents"][0]["parts"][0]["text"]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "summary": "Reviewed.",
+                                            "issues": [
+                                                {
+                                                    "original": "FastAPI",
+                                                    "suggestion": "Fast API",
+                                                    "category": "spelling",
+                                                    "severity": "warning",
+                                                    "reason": "Acronym check.",
+                                                },
+                                                {
+                                                    "original": "teh",
+                                                    "suggestion": "the",
+                                                    "category": "spelling",
+                                                    "severity": "error",
+                                                    "reason": "Typo.",
+                                                },
+                                            ],
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    res = await gemini_client.proofread_chunks(
+        ["FastAPI is teh framework."],
+        api_key="fake-key",
+        model="gemini-2.5-flash",
+        fmt="md",
+        dialect="en-US",
+        focus="academic",
+        style_rules="Use active voice in Methods.",
+        ignore_terms=["FastAPI"],
+        transport=httpx.MockTransport(handler),
+        chunk_delay_s=0.0,
+    )
+    assert "Use active voice in Methods." in captured_prompt
+    assert "FastAPI" in captured_prompt
+    assert res["issue_count"] == 1
+    assert res["issues"][0]["original"] == "teh"
+
+
+def test_endpoints_forward_style_rules_and_ignore_terms(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    seen: list[dict] = []
+
+    async def fake_proofread_chunks(chunks, **kwargs):
+        seen.append(kwargs)
+        return {"chunks_processed": len(chunks), "issue_count": 0, "summary": "OK", "issues": []}
+
+    monkeypatch.setattr(main, "proofread_chunks", fake_proofread_chunks)
+    client = TestClient(main.app)
+
+    r1 = client.post(
+        "/v1/proofread",
+        headers={"Authorization": "Bearer secret-token"},
+        json={
+            "text": "Sample text.",
+            "style_rules": "Prefer Oxford commas.",
+            "ignore_terms": ["CIM-APP", "cim-app", "FastAPI"],
+        },
+    )
+    assert r1.status_code == 200
+    assert seen[-1]["style_rules"] == "Prefer Oxford commas."
+    assert seen[-1]["ignore_terms"] == ["CIM-APP", "FastAPI"]
+
+    r2 = client.post(
+        "/v1/proofread/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("paper.txt", b"Sample text.", "text/plain")},
+        data={"style_rules": "Use passive voice.", "ignore_terms": "PyTorch, JAX\nPyTorch"},
+    )
+    assert r2.status_code == 200
+    assert seen[-1]["style_rules"] == "Use passive voice."
+    assert seen[-1]["ignore_terms"] == ["PyTorch", "JAX"]
+
+
+def test_cli_saves_markdown_report_and_sends_rules(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    paper = tmp_path / "draft.md"
+    paper.write_text("The data was analyzed.", encoding="utf-8")
+    rules = tmp_path / "rules.md"
+    rules.write_text("Use American English.", encoding="utf-8")
+    report = tmp_path / "out" / "report.md"
+
+    posted: dict = {}
+
+    class DummyResp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "filename": "draft.md",
+                "format": "md",
+                "dialect": "en-US",
+                "focus": "academic",
+                "word_count": 4,
+                "chunks_processed": 1,
+                "issue_count": 1,
+                "summary": "One minor style note.",
+                "issues": [
+                    {
+                        "original": "was analyzed",
+                        "suggestion": "were analyzed",
+                        "category": "grammar",
+                        "severity": "warning",
+                        "reason": "Plural agreement if referring to multiple points.",
+                        "chunk": 1,
+                    }
+                ],
+            }
+
+    def fake_post(url, *, headers, files, data, timeout):
+        posted["data"] = data
+        return DummyResp()
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setattr(proofread_cli.httpx, "post", fake_post)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "proofread_cli.py",
+            str(paper),
+            "--rules-file",
+            str(rules),
+            "--ignore",
+            "CIM-APP,FastAPI",
+            "--out",
+            str(report),
+        ],
+    )
+    rc = proofread_cli.main()
+    assert rc == 0
+    assert posted["data"]["style_rules"] == "Use American English."
+    assert posted["data"]["ignore_terms"] == "CIM-APP,FastAPI"
+    md = report.read_text(encoding="utf-8")
+    assert "# Proofread Report: draft.md" in md
+    assert "`was analyzed`" in md
+    assert "`were analyzed`" in md
+
+
+def test_extract_preview_and_include_chunks(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+
+    async def fake_proofread_chunks(chunks, **kwargs):
+        return {
+            "model_used": kwargs.get("model"),
+            "chunks_processed": len(chunks),
+            "issue_count": 1,
+            "summary": "One fix.",
+            "issues": [
+                {
+                    "original": "were conducted",
+                    "suggestion": "was conducted",
+                    "category": "grammar",
+                    "severity": "error",
+                    "reason": "Singular verb needed.",
+                    "chunk": 1,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(main, "proofread_chunks", fake_proofread_chunks)
+    client = TestClient(main.app)
+
+    # /v1/extract requires Bearer auth
+    assert client.post("/v1/extract", files={"file": ("note.txt", b"Hello.", "text/plain")}).status_code == 401
+
+    # /v1/extract returns extracted chunks without calling Gemini
+    ext_resp = client.post(
+        "/v1/extract",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("paper.md", b"# Title\n\nThe experiment were conducted well.", "text/markdown")},
+    )
+    assert ext_resp.status_code == 200
+    ext = ext_resp.json()
+    assert ext["filename"] == "paper.md"
+    assert ext["format"] == "md"
+    assert ext["chunk_count"] == 1
+    assert ext["chunks"] == ["# Title\n\nThe experiment were conducted well."]
+
+    # include_chunks=true returns chunks on /v1/proofread and /v1/proofread/file
+    txt_resp = client.post(
+        "/v1/proofread",
+        headers={"Authorization": "Bearer secret-token"},
+        json={"text": "The experiment were conducted well.", "include_chunks": True},
+    )
+    assert txt_resp.status_code == 200
+    assert txt_resp.json()["chunks"] == ["The experiment were conducted well."]
+
+    file_resp = client.post(
+        "/v1/proofread/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("paper.txt", b"The experiment were conducted well.", "text/plain")},
+        data={"include_chunks": "true"},
+    )
+    assert file_resp.status_code == 200
+    assert file_resp.json()["chunks"] == ["The experiment were conducted well."]
+
+
+@pytest.mark.anyio
+async def test_gemini_client_falls_back_on_503(monkeypatch: pytest.MonkeyPatch):
+    async def fake_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(gemini_client.asyncio, "sleep", fake_sleep)
+    called_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # URL looks like .../models/<model>:generateContent
+        model_name = request.url.path.rsplit("/", 1)[-1].split(":", 1)[0]
+        called_models.append(model_name)
+        if model_name == "gemini-3.8-flash":
+            return httpx.Response(503, text="high demand")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": json.dumps({"summary": "Clean.", "issues": []})}
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    res = await gemini_client.proofread_chunks(
+        ["Chunk one.", "Chunk two."],
+        api_key="fake-key",
+        model="gemini-3.8-flash",
+        fallback_model="gemini-3.5-flash-lite",
+        fmt="txt",
+        dialect="en-US",
+        focus="academic",
+        transport=httpx.MockTransport(handler),
+        chunk_delay_s=0.0,
+        max_retries=1,
+    )
+    # Chunk 1 fails primary twice (1 + 1 retry) -> falls back; Chunk 2 goes straight to fallback
+    assert called_models == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
+    assert res["model_used"] == "gemini-3.5-flash-lite"
+    assert res["issue_count"] == 0

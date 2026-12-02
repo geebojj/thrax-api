@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Thrax API — Paper Proofreader</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --card: #ffffff;
+      --border: #dfe3ea;
+      --text: #18202c;
+      --muted: #5c6675;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --err: #dc2626;
+      --err-bg: #fef2f2;
+      --err-hl: #fee2e2;
+      --warn: #d97706;
+      --warn-bg: #fffbeb;
+      --warn-hl: #fef3c7;
+      --sug: #2563eb;
+      --sug-bg: #eff6ff;
+      --sug-hl: #dbeafe;
+      --ok: #15803d;
+      --ok-bg: #f0fdf4;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1240px; margin: 24px auto; padding: 0 16px 48px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 12px; margin-bottom: 16px;
+    }
+    header h1 { margin: 0; font-size: 1.35rem; }
+    .sub { color: var(--muted); font-size: 0.88rem; margin-top: 2px; }
+    .nav-links a {
+      color: var(--accent); text-decoration: none; font-size: 0.88rem; font-weight: 500;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 18px; margin-bottom: 16px;
+    }
+    label { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 6px; }
+    input[type="text"], input[type="password"], select, textarea {
+      width: 100%; padding: 9px 11px; border: 1px solid var(--border);
+      border-radius: 8px; font: inherit; font-size: 0.93rem; background: #fff; color: var(--text);
+    }
+    textarea { resize: vertical; min-height: 90px; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+    .token-row { display: flex; gap: 8px; align-items: center; }
+    .token-row input { flex: 1; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .tab {
+      border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+      padding: 6px 13px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.85rem;
+    }
+    .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .dropzone {
+      border: 2px dashed var(--border); border-radius: var(--radius);
+      padding: 24px 16px; text-align: center; cursor: pointer;
+      background: #fafbfd; transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone.drag { border-color: var(--accent); background: var(--sug-bg); }
+    .dropzone strong { color: var(--accent); }
+    .file-pill {
+      margin-top: 10px; display: inline-block; padding: 4px 10px;
+      border-radius: 999px; background: var(--sug-bg); color: var(--accent);
+      font-size: 0.85rem; font-weight: 600;
+    }
+    details { margin-top: 12px; }
+    summary { cursor: pointer; font-size: 0.88rem; font-weight: 600; color: var(--muted); }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
+    .btn {
+      border: 1px solid transparent; border-radius: 8px; padding: 9px 16px;
+      font: inherit; font-size: 0.92rem; font-weight: 600; cursor: pointer;
+    }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-primary:disabled { opacity: 0.6; cursor: wait; }
+    .btn-secondary { background: #fff; border-color: var(--border); color: var(--text); }
+    .btn-sm { padding: 4px 10px; font-size: 0.8rem; }
+    .error-box {
+      background: var(--err-bg); border: 1px solid #fecaca; color: var(--err);
+      border-radius: 8px; padding: 11px 14px; margin-bottom: 16px; font-size: 0.92rem;
+    }
+    .stats {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+    }
+    .stat-chips { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.83rem; color: var(--muted); }
+    .stat-chips span {
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 999px; padding: 3px 10px;
+    }
+    .workspace {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+    .pane {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: #fcfcfd;
+      display: flex;
+      flex-direction: column;
+      max-height: 70vh;
+    }
+    .pane-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 8px; padding: 11px 14px; border-bottom: 1px solid var(--border);
+      background: #fff; border-radius: var(--radius) var(--radius) 0 0;
+    }
+    .pane-head h2 { margin: 0; font-size: 0.96rem; }
+    .pane-body { padding: 14px; overflow-y: auto; flex: 1; }
+    .legend { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.78rem; }
+    .legend span { padding: 2px 7px; border-radius: 6px; font-weight: 600; }
+    .legend .l-err { background: var(--err-hl); color: var(--err); }
+    .legend .l-warn { background: var(--warn-hl); color: var(--warn); }
+    .legend .l-sug { background: var(--sug-hl); color: var(--sug); }
+    .narrative {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 0.98rem;
+      line-height: 1.72;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .chunk-block + .chunk-block {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px dashed var(--border);
+    }
+    .chunk-label {
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    mark.hl {
+      border-radius: 4px;
+      padding: 1px 2px;
+      cursor: pointer;
+      color: inherit;
+      transition: box-shadow 0.15s;
+    }
+    mark.hl-error { background: var(--err-hl); border-bottom: 2px solid var(--err); }
+    mark.hl-warning { background: var(--warn-hl); border-bottom: 2px solid var(--warn); }
+    mark.hl-suggestion { background: var(--sug-hl); border-bottom: 2px solid var(--sug); }
+    mark.hl.active { box-shadow: 0 0 0 2px var(--text); }
+    .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .issue {
+      border: 1px solid var(--border); border-left-width: 4px;
+      border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; background: #fff;
+      cursor: pointer; transition: box-shadow 0.15s;
+    }
+    .issue.error { border-left-color: var(--err); }
+    .issue.warning { border-left-color: var(--warn); }
+    .issue.suggestion { border-left-color: var(--sug); }
+    .issue.active { box-shadow: 0 0 0 2px var(--accent); }
+    .issue-head {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 8px; margin-bottom: 8px; font-size: 0.82rem;
+    }
+    .badge {
+      padding: 2px 8px; border-radius: 999px; font-weight: 700; text-transform: uppercase;
+    }
+    .badge.error { background: var(--err-bg); color: var(--err); }
+    .badge.warning { background: var(--warn-bg); color: var(--warn); }
+    .badge.suggestion { background: var(--sug-bg); color: var(--sug); }
+    .unanchored {
+      margin-left: 6px; font-size: 0.74rem; color: var(--muted);
+      background: var(--bg); border: 1px solid var(--border);
+      padding: 1px 6px; border-radius: 999px;
+    }
+    .diff-line { margin: 4px 0; font-size: 0.91rem; }
+    .orig { background: var(--err-bg); color: #991b1b; padding: 2px 5px; border-radius: 4px; }
+    .sugg { background: var(--ok-bg); color: var(--ok); padding: 2px 5px; border-radius: 4px; }
+    .reason { margin-top: 6px; color: var(--muted); font-size: 0.87rem; }
+    .summary-banner {
+      background: #fff; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; margin-bottom: 12px; font-size: 0.9rem;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Thrax API</h1>
+        <div class="sub">Drop a paper to preview immediately, then inspect highlighted proofread suggestions side by side</div>
+      </div>
+      <div class="nav-links">
+        <a href="/docs" target="_blank" rel="noopener">Swagger /docs</a>
+      </div>
+    </header>
+
+    <section class="card">
+      <label for="token">API Token (stored locally in this browser)</label>
+      <div class="token-row">
+        <input id="token" type="password" placeholder="Paste API_TOKEN from .env" autocomplete="off" />
+        <button id="toggleToken" class="btn btn-secondary btn-sm" type="button">Show</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="tabs">
+        <button class="tab active" data-mode="file" type="button">Upload File</button>
+        <button class="tab" data-mode="text" type="button">Paste Text</button>
+      </div>
+
+      <div id="filePanel">
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <div><strong>Click to choose</strong> or drag &amp; drop your paper here</div>
+          <div class="sub">Supported: .docx, .pdf, .tex, .md, .txt — instant local preview on drop</div>
+          <div id="filePill" class="file-pill hidden"></div>
+        </div>
+        <input id="fileInput" type="file" accept=".docx,.pdf,.tex,.md,.txt" class="hidden" />
+      </div>
+
+      <div id="textPanel" class="hidden">
+        <div class="row" style="margin-bottom: 10px;">
+          <div>
+            <label for="textFormat">Format</label>
+            <select id="textFormat">
+              <option value="plain">plain</option>
+              <option value="md">md (Markdown)</option>
+              <option value="tex">tex (LaTeX)</option>
+              <option value="txt">txt</option>
+            </select>
+          </div>
+        </div>
+        <label for="rawText">Paper Text</label>
+        <textarea id="rawText" rows="7" placeholder="Paste your paper text here..."></textarea>
+      </div>
+
+      <div class="row" style="margin-top: 14px;">
+        <div>
+          <label for="dialect">Dialect</label>
+          <select id="dialect">
+            <option value="en-US">en-US (American)</option>
+            <option value="en-GB">en-GB (British)</option>
+          </select>
+        </div>
+        <div>
+          <label for="focus">Focus</label>
+          <select id="focus">
+            <option value="academic">academic</option>
+            <option value="standard">standard</option>
+            <option value="concise">concise</option>
+            <option value="grammar_only">grammar_only</option>
+          </select>
+        </div>
+      </div>
+
+      <details>
+        <summary>Optional: Custom style rules &amp; protected terms</summary>
+        <div style="margin-top: 10px;">
+          <label for="styleRules">Style Rules (optional)</label>
+          <textarea id="styleRules" rows="3" placeholder="e.g., Use active voice in Methods. Prefer Oxford commas."></textarea>
+        </div>
+        <div style="margin-top: 10px;">
+          <label for="ignoreTerms">Ignore Terms (comma-separated, optional)</label>
+          <input id="ignoreTerms" type="text" placeholder="e.g., CIM-APP, FastAPI, PyTorch" />
+        </div>
+      </details>
+
+      <div class="actions">
+        <button id="submitBtn" class="btn btn-primary" type="button">Proofread</button>
+        <span id="statusText" class="sub"></span>
+      </div>
+    </section>
+
+    <div id="errorBox" class="error-box hidden"></div>
+
+    <section id="workspaceCard" class="card hidden">
+      <div class="stats">
+        <div id="statChips" class="stat-chips"></div>
+        <button id="downloadBtn" class="btn btn-secondary btn-sm hidden" type="button">Download .md Report</button>
+      </div>
+
+      <div class="workspace">
+        <div class="pane">
+          <div class="pane-head">
+            <h2 id="previewTitle">Document Preview</h2>
+            <div id="legend" class="legend hidden">
+              <span class="l-err">Error</span>
+              <span class="l-warn">Warning</span>
+              <span class="l-sug">Suggestion</span>
+            </div>
+          </div>
+          <div id="narrativePane" class="pane-body narrative"></div>
+        </div>
+
+        <div class="pane">
+          <div class="pane-head">
+            <h2>Proofread Issues</h2>
+            <span id="anchorStats" class="sub"></span>
+          </div>
+          <div class="pane-body">
+            <div id="summaryBox" class="summary-banner hidden"></div>
+            <div id="filterBar" class="filters"></div>
+            <div id="issuesList"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const TOKEN_KEY = "proofread_api_token";
+    let mode = "file";
+    let selectedFile = null;
+    let previewData = null;
+    let lastResult = null;
+    let activeSeverity = "all";
+    let activeIssueIdx = null;
+    let previewAbort = null;
+    let matchedIssueSet = new Set();
+
+    $("token").value = localStorage.getItem(TOKEN_KEY) || "";
+    $("token").addEventListener("input", () => {
+      localStorage.setItem(TOKEN_KEY, $("token").value.trim());
+    });
+    $("token").addEventListener("change", () => {
+      if (mode === "file" && selectedFile && !previewData && $("token").value.trim()) {
+        previewFile(selectedFile);
+      }
+    });
+    $("toggleToken").addEventListener("click", () => {
+      const hidden = $("token").type === "password";
+      $("token").type = hidden ? "text" : "password";
+      $("toggleToken").textContent = hidden ? "Hide" : "Show";
+    });
+
+    document.querySelectorAll(".tab[data-mode]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        mode = tab.dataset.mode;
+        document.querySelectorAll(".tab[data-mode]").forEach((t) => t.classList.toggle("active", t === tab));
+        $("filePanel").classList.toggle("hidden", mode !== "file");
+        $("textPanel").classList.toggle("hidden", mode !== "text");
+      });
+    });
+
+    function showError(msg) {
+      $("errorBox").textContent = msg;
+      $("errorBox").classList.remove("hidden");
+    }
+
+    function clearError() {
+      $("errorBox").classList.add("hidden");
+      $("errorBox").textContent = "";
+    }
+
+    function escapeRegex(str) {
+      return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function findIssueSpan(chunkText, original, takenRanges) {
+      const needle = (original || "").trim();
+      if (!needle) return null;
+
+      const overlaps = (start, end) => takenRanges.some((r) => start < r.end && end > r.start);
+
+      let pos = 0;
+      while (pos <= chunkText.length) {
+        const idx = chunkText.indexOf(needle, pos);
+        if (idx === -1) break;
+        const end = idx + needle.length;
+        if (!overlaps(idx, end)) return { start: idx, end };
+        pos = idx + 1;
+      }
+
+      const words = needle.split(/\s+/).map(escapeRegex);
+      if (!words.length) return null;
+      const pattern = words.join("\\s+");
+      for (const flags of ["g", "gi"]) {
+        const re = new RegExp(pattern, flags);
+        let match;
+        while ((match = re.exec(chunkText)) !== null) {
+          const start = match.index;
+          const end = start + match[0].length;
+          if (!overlaps(start, end)) return { start, end };
+        }
+      }
+      return null;
+    }
+
+    function renderNarrative(chunks, issues) {
+      const pane = $("narrativePane");
+      pane.replaceChildren();
+      matchedIssueSet = new Set();
+
+      if (!chunks || !chunks.length) {
+        const empty = document.createElement("div");
+        empty.className = "sub";
+        empty.textContent = "No preview text available.";
+        pane.appendChild(empty);
+        return;
+      }
+
+      const byChunk = new Map();
+      (issues || []).forEach((issue, idx) => {
+        const chunkNo = Number(issue.chunk || 1);
+        if (!byChunk.has(chunkNo)) byChunk.set(chunkNo, []);
+        byChunk.get(chunkNo).push({ idx, issue });
+      });
+
+      chunks.forEach((chunkText, zeroIdx) => {
+        const chunkNo = zeroIdx + 1;
+        const block = document.createElement("div");
+        block.className = "chunk-block";
+
+        if (chunks.length > 1) {
+          const lbl = document.createElement("div");
+          lbl.className = "chunk-label";
+          lbl.textContent = `Chunk ${chunkNo} of ${chunks.length}`;
+          block.appendChild(lbl);
+        }
+
+        const spans = [];
+        for (const item of byChunk.get(chunkNo) || []) {
+          const hit = findIssueSpan(chunkText, item.issue.original, spans);
+          if (hit) {
+            spans.push({ ...hit, idx: item.idx, severity: item.issue.severity || "suggestion", issue: item.issue });
+            matchedIssueSet.add(item.idx);
+          }
+        }
+        spans.sort((a, b) => a.start - b.start);
+
+        let cursor = 0;
+        for (const sp of spans) {
+          if (sp.start > cursor) {
+            block.appendChild(document.createTextNode(chunkText.slice(cursor, sp.start)));
+          }
+          const mark = document.createElement("mark");
+          mark.className = `hl hl-${sp.severity}`;
+          mark.dataset.issueIdx = String(sp.idx);
+          mark.title = `Suggestion: ${sp.issue.suggestion || ""}`;
+          mark.textContent = chunkText.slice(sp.start, sp.end);
+          mark.addEventListener("click", () => focusIssue(sp.idx, "from-preview"));
+          block.appendChild(mark);
+          cursor = sp.end;
+        }
+        if (cursor < chunkText.length) {
+          block.appendChild(document.createTextNode(chunkText.slice(cursor)));
+        }
+
+        pane.appendChild(block);
+      });
+    }
+
+    function focusIssue(idx, source) {
+      activeIssueIdx = idx;
+      if (source === "from-preview" && activeSeverity !== "all") {
+        const issue = lastResult?.issues?.[idx];
+        if (issue && issue.severity !== activeSeverity) {
+          activeSeverity = "all";
+          renderFilterTabs();
+          renderIssues();
+        }
+      }
+
+      document.querySelectorAll("mark.hl.active").forEach((el) => el.classList.remove("active"));
+      document.querySelectorAll(".issue.active").forEach((el) => el.classList.remove("active"));
+
+      const mark = document.querySelector(`mark.hl[data-issue-idx="${idx}"]`);
+      const card = document.querySelector(`.issue[data-issue-idx="${idx}"]`);
+      if (mark) {
+        mark.classList.add("active");
+        if (source === "from-card") mark.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      if (card) {
+        card.classList.add("active");
+        if (source === "from-preview") card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
+
+    function renderStatChips(meta) {
+      const chips = $("statChips");
+      chips.replaceChildren();
+      const items = [
+        meta.filename ? `File: ${meta.filename}` : `Format: ${meta.format}`,
+        `Words: ${meta.word_count}`,
+        `Chunks: ${meta.chunks_processed ?? meta.chunk_count}`,
+      ];
+      if (meta.dialect) items.push(`Dialect: ${meta.dialect}`);
+      if (meta.focus) items.push(`Focus: ${meta.focus}`);
+      if (meta.model_used) items.push(`Model: ${meta.model_used}`);
+      if (typeof meta.issue_count === "number") items.push(`Issues: ${meta.issue_count}`);
+      items.forEach((label) => {
+        const s = document.createElement("span");
+        s.textContent = label;
+        chips.appendChild(s);
+      });
+    }
+
+    function renderPreviewState(data) {
+      previewData = data;
+      lastResult = null;
+      activeIssueIdx = null;
+      renderStatChips(data);
+      $("downloadBtn").classList.add("hidden");
+      $("legend").classList.add("hidden");
+      $("previewTitle").textContent = "Document Preview (Ready)";
+      $("anchorStats").textContent = "Not proofread yet";
+      $("summaryBox").classList.add("hidden");
+      $("filterBar").replaceChildren();
+
+      renderNarrative(data.chunks || [], []);
+
+      const list = $("issuesList");
+      list.replaceChildren();
+      const note = document.createElement("div");
+      note.className = "sub";
+      note.textContent = "Preview extracted locally (0 Gemini calls). Click Proofread above to highlight suggested edits.";
+      list.appendChild(note);
+
+      $("workspaceCard").classList.remove("hidden");
+    }
+
+    function renderFilterTabs() {
+      const filterBar = $("filterBar");
+      filterBar.replaceChildren();
+      const issues = lastResult?.issues || [];
+      const counts = { all: issues.length, error: 0, warning: 0, suggestion: 0 };
+      issues.forEach((it) => { if (counts[it.severity] !== undefined) counts[it.severity]++; });
+      ["all", "error", "warning", "suggestion"].forEach((sev) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `tab ${sev === activeSeverity ? "active" : ""}`;
+        btn.textContent = `${sev} (${counts[sev]})`;
+        btn.addEventListener("click", () => {
+          activeSeverity = sev;
+          renderFilterTabs();
+          renderIssues();
+        });
+        filterBar.appendChild(btn);
+      });
+    }
+
+    function renderIssues() {
+      const list = $("issuesList");
+      list.replaceChildren();
+      const allIssues = lastResult?.issues || [];
+      const indexed = allIssues
+        .map((issue, idx) => ({ issue, idx }))
+        .filter(({ issue }) => activeSeverity === "all" || issue.severity === activeSeverity);
+
+      if (!indexed.length) {
+        const empty = document.createElement("div");
+        empty.className = "sub";
+        empty.textContent = "No issues in this view.";
+        list.appendChild(empty);
+        return;
+      }
+
+      indexed.forEach(({ issue, idx }) => {
+        const card = document.createElement("div");
+        card.className = `issue ${issue.severity || "suggestion"}${idx === activeIssueIdx ? " active" : ""}`;
+        card.dataset.issueIdx = String(idx);
+        card.addEventListener("click", () => focusIssue(idx, "from-card"));
+
+        const head = document.createElement("div");
+        head.className = "issue-head";
+        const left = document.createElement("div");
+        const badge = document.createElement("span");
+        badge.className = `badge ${issue.severity || "suggestion"}`;
+        badge.textContent = issue.severity || "suggestion";
+        const meta = document.createElement("span");
+        meta.className = "sub";
+        meta.style.marginLeft = "8px";
+        meta.textContent = `${issue.category || ""} · chunk ${issue.chunk ?? "?"}`;
+        left.append(badge, meta);
+
+        if (!matchedIssueSet.has(idx)) {
+          const un = document.createElement("span");
+          un.className = "unanchored";
+          un.textContent = "Not anchored in preview";
+          left.appendChild(un);
+        }
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-secondary btn-sm";
+        copyBtn.textContent = "Copy fix";
+        copyBtn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          await navigator.clipboard.writeText(issue.suggestion || "");
+          copyBtn.textContent = "Copied";
+          setTimeout(() => { copyBtn.textContent = "Copy fix"; }, 1200);
+        });
+        head.append(left, copyBtn);
+
+        const origLine = document.createElement("div");
+        origLine.className = "diff-line";
+        const origLabel = document.createElement("strong");
+        origLabel.textContent = "Original: ";
+        const origSpan = document.createElement("span");
+        origSpan.className = "orig";
+        origSpan.textContent = issue.original || "";
+        origLine.append(origLabel, origSpan);
+
+        const suggLine = document.createElement("div");
+        suggLine.className = "diff-line";
+        const suggLabel = document.createElement("strong");
+        suggLabel.textContent = "Suggestion: ";
+        const suggSpan = document.createElement("span");
+        suggSpan.className = "sugg";
+        suggSpan.textContent = issue.suggestion || "";
+        suggLine.append(suggLabel, suggSpan);
+
+        const reason = document.createElement("div");
+        reason.className = "reason";
+        reason.textContent = issue.reason || "";
+
+        card.append(head, origLine, suggLine, reason);
+        list.appendChild(card);
+      });
+    }
+
+    function renderProofreadResults(data) {
+      lastResult = data;
+      activeSeverity = "all";
+      activeIssueIdx = null;
+      renderStatChips(data);
+      $("downloadBtn").classList.remove("hidden");
+      $("legend").classList.remove("hidden");
+      $("previewTitle").textContent = "Highlighted Narrative";
+
+      const chunks = data.chunks || previewData?.chunks || [];
+      renderNarrative(chunks, data.issues || []);
+      const total = (data.issues || []).length;
+      $("anchorStats").textContent = total ? `${matchedIssueSet.size}/${total} highlighted in text` : "Clean";
+
+      if (data.summary) {
+        $("summaryBox").textContent = `Summary: ${data.summary}`;
+        $("summaryBox").classList.remove("hidden");
+      } else {
+        $("summaryBox").classList.add("hidden");
+      }
+
+      renderFilterTabs();
+      renderIssues();
+      $("workspaceCard").classList.remove("hidden");
+    }
+
+    async function previewFile(file) {
+      clearError();
+      const token = $("token").value.trim();
+      if (!token) {
+        $("statusText").textContent = "Enter API_TOKEN above to preview this file.";
+        return;
+      }
+
+      if (previewAbort) previewAbort.abort();
+      previewAbort = new AbortController();
+      $("statusText").textContent = "Extracting preview...";
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        const resp = await fetch("/v1/extract", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          body: fd,
+          signal: previewAbort.signal,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          $("workspaceCard").classList.add("hidden");
+          previewData = null;
+          showError(data.detail || `Preview failed (${resp.status}).`);
+          return;
+        }
+        renderPreviewState(data);
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          showError(`Preview error: ${err.message}`);
+        }
+      } finally {
+        if ($("statusText").textContent === "Extracting preview...") {
+          $("statusText").textContent = "";
+        }
+      }
+    }
+
+    function setFile(file) {
+      selectedFile = file || null;
+      previewData = null;
+      lastResult = null;
+      if (!selectedFile) {
+        $("filePill").classList.add("hidden");
+        return;
+      }
+      const kb = Math.max(1, Math.round(selectedFile.size / 1024));
+      $("filePill").textContent = `${selectedFile.name} (${kb} KB)`;
+      $("filePill").classList.remove("hidden");
+      previewFile(selectedFile);
+    }
+
+    $("dropzone").addEventListener("click", () => $("fileInput").click());
+    $("dropzone").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") $("fileInput").click(); });
+    $("fileInput").addEventListener("change", () => setFile($("fileInput").files[0]));
+    $("dropzone").addEventListener("dragover", (e) => { e.preventDefault(); $("dropzone").classList.add("drag"); });
+    $("dropzone").addEventListener("dragleave", () => $("dropzone").classList.remove("drag"));
+    $("dropzone").addEventListener("drop", (e) => {
+      e.preventDefault();
+      $("dropzone").classList.remove("drag");
+      if (e.dataTransfer.files.length) setFile(e.dataTransfer.files[0]);
+    });
+
+    function buildMarkdown(data) {
+      const lines = [
+        `# Proofread Report: ${data.filename || "Text"}`,
+        "",
+        `- **Format:** \`${data.format || "?"}\` | **Dialect:** \`${data.dialect || "?"}\` | **Focus:** \`${data.focus || "?"}\``,
+        `- **Words:** ${data.word_count || 0} | **Chunks:** ${data.chunks_processed || 0} | **Issues:** ${data.issue_count || 0}`,
+      ];
+      if (data.summary) lines.push("", "## Summary", "", data.summary);
+      lines.push("", "## Issues", "");
+      const issues = data.issues || [];
+      if (!issues.length) lines.push("No issues found.");
+      issues.forEach((issue, i) => {
+        lines.push(
+          `### ${i + 1}. [${issue.severity}] ${issue.category} (chunk ${issue.chunk ?? "?"})`,
+          `- **Original:** \`${issue.original}\``,
+          `- **Suggestion:** \`${issue.suggestion}\``,
+          `- **Reason:** ${issue.reason}`,
+          ""
+        );
+      });
+      return lines.join("\n").trimEnd() + "\n";
+    }
+
+    $("downloadBtn").addEventListener("click", () => {
+      if (!lastResult) return;
+      const md = buildMarkdown(lastResult);
+      const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const base = (lastResult.filename || "proofread").replace(/\.[^.]+$/, "");
+      a.href = url;
+      a.download = `${base}-report.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    $("submitBtn").addEventListener("click", async () => {
+      clearError();
+      const token = $("token").value.trim();
+      if (!token) return showError("Enter your API_TOKEN from .env first.");
+
+      const styleRules = $("styleRules").value.trim();
+      const ignoreRaw = $("ignoreTerms").value.trim();
+
+      let resp;
+      $("submitBtn").disabled = true;
+      $("statusText").textContent = "Proofreading with Gemini (this may take 5–30s for multi-page papers)...";
+      try {
+        if (mode === "file") {
+          if (!selectedFile) {
+            showError("Choose a .docx, .pdf, .tex, .md, or .txt file first.");
+            return;
+          }
+          const fd = new FormData();
+          fd.append("file", selectedFile);
+          fd.append("dialect", $("dialect").value);
+          fd.append("focus", $("focus").value);
+          fd.append("include_chunks", "true");
+          if (styleRules) fd.append("style_rules", styleRules);
+          if (ignoreRaw) fd.append("ignore_terms", ignoreRaw);
+          resp = await fetch("/v1/proofread/file", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+            body: fd,
+          });
+        } else {
+          const text = $("rawText").value.trim();
+          if (!text) {
+            showError("Paste some text to proofread first.");
+            return;
+          }
+          const ignoreList = ignoreRaw ? ignoreRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+          resp = await fetch("/v1/proofread", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              text,
+              format: $("textFormat").value,
+              dialect: $("dialect").value,
+              focus: $("focus").value,
+              style_rules: styleRules || null,
+              ignore_terms: ignoreList,
+              include_chunks: true,
+            }),
+          });
+        }
+
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showError(data.detail || `Request failed (${resp.status}).`);
+          return;
+        }
+        renderProofreadResults(data);
+      } catch (err) {
+        showError(`Network error: ${err.message}`);
+      } finally {
+        $("submitBtn").disabled = false;
+        $("statusText").textContent = "";
+      }
+    });
+  </script>
+</body>
+</html>
