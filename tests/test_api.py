@@ -14,6 +14,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app import gemini_client, main
 from app.extractors import chunk_text, extract_text
+from app.patcher import apply_edits_to_docx, apply_edits_to_text
 from cli import proofread as proofread_cli
 
 
@@ -573,3 +574,197 @@ async def test_gemini_client_falls_back_on_503(monkeypatch: pytest.MonkeyPatch):
     assert called_models == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"]
     assert res["model_used"] == "gemini-3.5-flash-lite"
     assert res["issue_count"] == 0
+
+
+def test_apply_edits_to_text_respects_chunks_and_skips_missing():
+    text = "The test were conducted early.\n\nLater, the test were conducted again."
+    res = apply_edits_to_text(
+        text,
+        [
+            {"original": "were conducted", "suggestion": "was conducted", "chunk": 2},
+            {"original": "nonexistent snippet", "suggestion": "x", "chunk": 1},
+        ],
+        max_chunk_chars=35,
+    )
+    assert res.applied_count == 1
+    assert res.skipped_count == 1
+    # Chunk 1 remains untouched; chunk 2 gets the fix
+    assert res.text == "The test were conducted early.\n\nLater, the test was conducted again."
+
+
+def test_apply_edits_to_docx_preserves_runs_namespaces_and_patches_cross_run():
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" '
+        'mc:Ignorable="w14">'
+        "<w:body>"
+        '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>The experiment </w:t></w:r>'
+        '<w:r><w:t>were </w:t></w:r><w:r><w:t>conducted well and </w:t></w:r>'
+        '<w:r><w:t>teh result holds.</w:t></w:r></w:p>'
+        "</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", doc_xml)
+
+    res = apply_edits_to_docx(
+        buf.getvalue(),
+        [
+            {"original": "were conducted", "suggestion": "was conducted", "chunk": 1},
+            {"original": "teh result", "suggestion": "the result", "chunk": 1},
+        ],
+    )
+    assert res.applied_count == 2
+    assert res.skipped_count == 0
+
+    _, extracted = extract_text("revised.docx", res.content)
+    assert extracted == "The experiment was conducted well and the result holds."
+
+    with zipfile.ZipFile(io.BytesIO(res.content), "r") as zf:
+        assert "[Content_Types].xml" in zf.namelist()
+        updated_xml = zf.read("word/document.xml").decode("utf-8")
+        assert 'mc:Ignorable="w14"' in updated_xml
+        assert "<w:b/>" in updated_xml
+
+
+def test_apply_endpoints_for_text_tex_docx_and_pdf(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    client = TestClient(main.app)
+
+    # Auth enforced
+    assert client.post("/v1/apply", json={"text": "hello", "edits": []}).status_code == 401
+    assert client.post("/v1/apply/file", files={"file": ("a.txt", b"hello", "text/plain")}).status_code == 401
+
+    # /v1/apply patches raw text
+    r_text = client.post(
+        "/v1/apply",
+        headers={"Authorization": "Bearer secret-token"},
+        json={
+            "text": "The data were clean and teh plot is clear.",
+            "edits": [{"original": "teh plot", "suggestion": "the plot", "chunk": 1}],
+        },
+    )
+    assert r_text.status_code == 200
+    assert r_text.json()["text"] == "The data were clean and the plot is clear."
+    assert r_text.json()["applied_count"] == 1
+
+    # /v1/apply/file preserves LaTeX % comments in .tex
+    tex_src = b"Results show teh gain.\n% keep this comment\nDone.\n"
+    r_tex = client.post(
+        "/v1/apply/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("paper.tex", tex_src, "text/plain")},
+        data={"edits_json": json.dumps([{"original": "teh gain", "suggestion": "the gain"}])},
+    )
+    assert r_tex.status_code == 200
+    assert r_tex.headers["X-Applied-Count"] == "1"
+    assert "paper-revised.tex" in r_tex.headers["Content-Disposition"]
+    assert r_tex.text == "Results show the gain.\n% keep this comment\nDone.\n"
+
+    # /v1/apply/file patches .docx and returns downloadable docx
+    docx_bytes = _make_docx_bytes(["The experiment were conducted well."])
+    r_docx = client.post(
+        "/v1/apply/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("draft.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        data={"edits_json": json.dumps([{"original": "were conducted", "suggestion": "was conducted"}])},
+    )
+    assert r_docx.status_code == 200
+    assert "draft-revised.docx" in r_docx.headers["Content-Disposition"]
+    assert extract_text("draft-revised.docx", r_docx.content) == ("docx", "The experiment was conducted well.")
+
+    # /v1/apply/file converts .pdf to -revised.txt
+    pdf_bytes = _make_pdf_bytes("Hello teh world.")
+    r_pdf = client.post(
+        "/v1/apply/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("paper.pdf", pdf_bytes, "application/pdf")},
+        data={"edits_json": json.dumps([{"original": "teh world", "suggestion": "the world"}])},
+    )
+    assert r_pdf.status_code == 200
+    assert "paper-revised.txt" in r_pdf.headers["Content-Disposition"]
+    assert r_pdf.text == "Hello the world."
+
+    # Bad edits_json rejected cleanly
+    r_bad = client.post(
+        "/v1/apply/file",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("a.txt", b"hello", "text/plain")},
+        data={"edits_json": "{not-json"},
+    )
+    assert r_bad.status_code == 400
+
+
+def test_ui_serves_interactive_editor_controls():
+    client = TestClient(main.app)
+    html = client.get("/").text
+    assert "Revised Preview" in html
+    assert "Download Revised" in html
+    assert "Accept All Errors" in html
+
+
+def test_cli_apply_filters_severity_and_writes_revised_file(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    paper = tmp_path / "draft.md"
+    paper.write_text("Teh data was shown.", encoding="utf-8")
+    calls: list[dict] = []
+
+    class ProofreadResp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "filename": "draft.md",
+                "format": "md",
+                "dialect": "en-US",
+                "focus": "academic",
+                "word_count": 4,
+                "chunks_processed": 1,
+                "issue_count": 2,
+                "summary": "Two items.",
+                "issues": [
+                    {
+                        "original": "Teh",
+                        "suggestion": "The",
+                        "category": "spelling",
+                        "severity": "error",
+                        "reason": "Typo.",
+                        "chunk": 1,
+                    },
+                    {
+                        "original": "was shown",
+                        "suggestion": "is presented",
+                        "category": "academic_tone",
+                        "severity": "suggestion",
+                        "reason": "Style.",
+                        "chunk": 1,
+                    },
+                ],
+            }
+
+    class ApplyResp:
+        status_code = 200
+        content = b"The data was shown."
+        headers = {"X-Applied-Count": "1", "X-Skipped-Count": "0"}
+
+    def fake_post(url, *, headers, files, data, timeout):
+        calls.append({"url": url, "data": data})
+        return ApplyResp() if url.endswith("/v1/apply/file") else ProofreadResp()
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setattr(proofread_cli.httpx, "post", fake_post)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["proofread_cli.py", str(paper), "--apply", "--apply-severity", "error"],
+    )
+    rc = proofread_cli.main()
+    assert rc == 0
+    assert len(calls) == 2
+    sent_edits = json.loads(calls[1]["data"]["edits_json"])
+    assert len(sent_edits) == 1
+    assert sent_edits[0]["original"] == "Teh"
+    revised_path = tmp_path / "draft-revised.md"
+    assert revised_path.read_bytes() == b"The data was shown."

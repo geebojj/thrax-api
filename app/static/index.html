@@ -155,22 +155,54 @@
       padding: 1px 2px;
       cursor: pointer;
       color: inherit;
-      transition: box-shadow 0.15s;
+      transition: box-shadow 0.15s, opacity 0.15s;
     }
     mark.hl-error { background: var(--err-hl); border-bottom: 2px solid var(--err); }
     mark.hl-warning { background: var(--warn-hl); border-bottom: 2px solid var(--warn); }
     mark.hl-suggestion { background: var(--sug-hl); border-bottom: 2px solid var(--sug); }
-    mark.hl.active { box-shadow: 0 0 0 2px var(--text); }
+    mark.hl.accepted {
+      background: var(--ok-bg);
+      border-bottom: 2px solid var(--ok);
+      text-decoration: line-through;
+    }
+    mark.hl.dismissed {
+      background: transparent;
+      border-bottom: 1px dashed var(--border);
+      color: var(--muted);
+    }
+    mark.hl.active, ins.hl-applied.active { box-shadow: 0 0 0 2px var(--text); }
+    ins.hl-applied {
+      text-decoration: none;
+      background: var(--ok-bg);
+      color: var(--ok);
+      border-bottom: 2px solid var(--ok);
+      border-radius: 4px;
+      padding: 1px 3px;
+      cursor: pointer;
+    }
+    .stats-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .view-switch { display: inline-flex; gap: 4px; }
+    .view-switch .tab { padding: 3px 9px; font-size: 0.78rem; }
+    .bulk-bar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 8px; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
+    }
+    .bulk-actions { display: flex; flex-wrap: wrap; gap: 6px; }
     .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
     .issue {
       border: 1px solid var(--border); border-left-width: 4px;
       border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; background: #fff;
-      cursor: pointer; transition: box-shadow 0.15s;
+      cursor: pointer; transition: box-shadow 0.15s, opacity 0.15s;
     }
     .issue.error { border-left-color: var(--err); }
     .issue.warning { border-left-color: var(--warn); }
     .issue.suggestion { border-left-color: var(--sug); }
+    .issue.accepted { background: #f7fef9; border-color: #bbf7d0; border-left-color: var(--ok); }
+    .issue.dismissed { opacity: 0.56; background: #fafbfc; }
     .issue.active { box-shadow: 0 0 0 2px var(--accent); }
+    .issue-actions { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+    .btn-accept.active { background: var(--ok); border-color: var(--ok); color: #fff; }
+    .btn-dismiss.active { background: var(--bg); border-color: var(--muted); color: var(--muted); }
     .issue-head {
       display: flex; justify-content: space-between; align-items: center;
       gap: 8px; margin-bottom: 8px; font-size: 0.82rem;
@@ -290,17 +322,27 @@
     <section id="workspaceCard" class="card hidden">
       <div class="stats">
         <div id="statChips" class="stat-chips"></div>
-        <button id="downloadBtn" class="btn btn-secondary btn-sm hidden" type="button">Download .md Report</button>
+        <div class="stats-actions">
+          <button id="copyRevisedBtn" class="btn btn-secondary btn-sm hidden" type="button" disabled>Copy Revised Text</button>
+          <button id="downloadRevisedBtn" class="btn btn-primary btn-sm hidden" type="button" disabled>Download Revised</button>
+          <button id="downloadBtn" class="btn btn-secondary btn-sm hidden" type="button">Download .md Report</button>
+        </div>
       </div>
 
       <div class="workspace">
         <div class="pane">
           <div class="pane-head">
             <h2 id="previewTitle">Document Preview</h2>
-            <div id="legend" class="legend hidden">
-              <span class="l-err">Error</span>
-              <span class="l-warn">Warning</span>
-              <span class="l-sug">Suggestion</span>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+              <div id="viewSwitch" class="view-switch hidden">
+                <button class="tab active" data-view="original" type="button">Original</button>
+                <button class="tab" data-view="revised" type="button">Revised Preview</button>
+              </div>
+              <div id="legend" class="legend hidden">
+                <span class="l-err">Error</span>
+                <span class="l-warn">Warning</span>
+                <span class="l-sug">Suggestion</span>
+              </div>
             </div>
           </div>
           <div id="narrativePane" class="pane-body narrative"></div>
@@ -311,8 +353,16 @@
             <h2>Proofread Issues</h2>
             <span id="anchorStats" class="sub"></span>
           </div>
-          <div class="pane-body">
+          <div class="pane-body" id="issuesPaneBody">
             <div id="summaryBox" class="summary-banner hidden"></div>
+            <div id="bulkBar" class="bulk-bar hidden">
+              <span id="decisionSummary" class="sub"></span>
+              <div class="bulk-actions">
+                <button id="acceptErrorsBtn" class="btn btn-secondary btn-sm" type="button">Accept All Errors</button>
+                <button id="acceptAllBtn" class="btn btn-secondary btn-sm" type="button">Accept All</button>
+                <button id="resetDecisionsBtn" class="btn btn-secondary btn-sm" type="button">Reset</button>
+              </div>
+            </div>
             <div id="filterBar" class="filters"></div>
             <div id="issuesList"></div>
           </div>
@@ -328,10 +378,13 @@
     let selectedFile = null;
     let previewData = null;
     let lastResult = null;
+    let lastInputMeta = null;
     let activeSeverity = "all";
     let activeIssueIdx = null;
     let previewAbort = null;
     let matchedIssueSet = new Set();
+    let decisions = {};
+    let viewMode = "original";
 
     $("token").value = localStorage.getItem(TOKEN_KEY) || "";
     $("token").addEventListener("input", () => {
@@ -372,18 +425,22 @@
     }
 
     function findIssueSpan(chunkText, original, takenRanges) {
-      const needle = (original || "").trim();
+      if (!original) return null;
+      const needle = original.trim();
       if (!needle) return null;
 
       const overlaps = (start, end) => takenRanges.some((r) => start < r.end && end > r.start);
+      const candidates = needle !== original ? [original, needle] : [original];
 
-      let pos = 0;
-      while (pos <= chunkText.length) {
-        const idx = chunkText.indexOf(needle, pos);
-        if (idx === -1) break;
-        const end = idx + needle.length;
-        if (!overlaps(idx, end)) return { start: idx, end };
-        pos = idx + 1;
+      for (const candidate of candidates) {
+        let pos = 0;
+        while (pos <= chunkText.length) {
+          const idx = chunkText.indexOf(candidate, pos);
+          if (idx === -1) break;
+          const end = idx + candidate.length;
+          if (!overlaps(idx, end)) return { start: idx, end };
+          pos = idx + 1;
+        }
       }
 
       const words = needle.split(/\s+/).map(escapeRegex);
@@ -401,8 +458,53 @@
       return null;
     }
 
+    function computeChunkSpans(chunkText, items) {
+      const spans = [];
+      for (const item of items) {
+        const hit = findIssueSpan(chunkText, item.issue.original, spans);
+        if (hit) {
+          spans.push({
+            ...hit,
+            idx: item.idx,
+            severity: item.issue.severity || "suggestion",
+            issue: item.issue,
+          });
+        }
+      }
+      spans.sort((a, b) => a.start - b.start);
+      return spans;
+    }
+
+    function getAcceptedEdits() {
+      const issues = lastResult?.issues || [];
+      return issues
+        .map((issue, idx) => ({ issue, idx }))
+        .filter(({ idx }) => decisions[idx] === "accepted");
+    }
+
+    function buildRevisedTextFromChunks() {
+      const chunks = lastResult?.chunks || previewData?.chunks || [];
+      const acceptedByChunk = new Map();
+      getAcceptedEdits().forEach(({ idx, issue }) => {
+        const chunkNo = Number(issue.chunk || 1);
+        if (!acceptedByChunk.has(chunkNo)) acceptedByChunk.set(chunkNo, []);
+        acceptedByChunk.get(chunkNo).push({ idx, issue });
+      });
+      return chunks.map((chunkText, zeroIdx) => {
+        const spans = computeChunkSpans(chunkText, acceptedByChunk.get(zeroIdx + 1) || []);
+        let out = "";
+        let cursor = 0;
+        for (const sp of spans) {
+          out += chunkText.slice(cursor, sp.start) + (sp.issue.suggestion || "");
+          cursor = sp.end;
+        }
+        return out + chunkText.slice(cursor);
+      }).join("\n\n");
+    }
+
     function renderNarrative(chunks, issues) {
       const pane = $("narrativePane");
+      const prevScroll = pane.scrollTop;
       pane.replaceChildren();
       matchedIssueSet = new Set();
 
@@ -421,6 +523,14 @@
         byChunk.get(chunkNo).push({ idx, issue });
       });
 
+      const isRevisedView = viewMode === "revised" && Boolean(lastResult);
+      if (isRevisedView && getAcceptedEdits().length === 0) {
+        const hint = document.createElement("div");
+        hint.className = "summary-banner";
+        hint.textContent = "No accepted edits yet. Click Accept on any issue (or Accept All Errors) to preview the revised document.";
+        pane.appendChild(hint);
+      }
+
       chunks.forEach((chunkText, zeroIdx) => {
         const chunkNo = zeroIdx + 1;
         const block = document.createElement("div");
@@ -433,28 +543,37 @@
           block.appendChild(lbl);
         }
 
-        const spans = [];
-        for (const item of byChunk.get(chunkNo) || []) {
-          const hit = findIssueSpan(chunkText, item.issue.original, spans);
-          if (hit) {
-            spans.push({ ...hit, idx: item.idx, severity: item.issue.severity || "suggestion", issue: item.issue });
-            matchedIssueSet.add(item.idx);
-          }
-        }
-        spans.sort((a, b) => a.start - b.start);
+        const chunkItems = byChunk.get(chunkNo) || [];
+        const allSpans = computeChunkSpans(chunkText, chunkItems);
+        allSpans.forEach((sp) => matchedIssueSet.add(sp.idx));
+
+        const spans = isRevisedView
+          ? computeChunkSpans(chunkText, chunkItems.filter((it) => decisions[it.idx] === "accepted"))
+          : allSpans;
 
         let cursor = 0;
         for (const sp of spans) {
           if (sp.start > cursor) {
             block.appendChild(document.createTextNode(chunkText.slice(cursor, sp.start)));
           }
-          const mark = document.createElement("mark");
-          mark.className = `hl hl-${sp.severity}`;
-          mark.dataset.issueIdx = String(sp.idx);
-          mark.title = `Suggestion: ${sp.issue.suggestion || ""}`;
-          mark.textContent = chunkText.slice(sp.start, sp.end);
-          mark.addEventListener("click", () => focusIssue(sp.idx, "from-preview"));
-          block.appendChild(mark);
+          if (isRevisedView) {
+            const ins = document.createElement("ins");
+            ins.className = `hl-applied${sp.idx === activeIssueIdx ? " active" : ""}`;
+            ins.dataset.issueIdx = String(sp.idx);
+            ins.title = `Original: ${sp.issue.original || ""}`;
+            ins.textContent = sp.issue.suggestion || "";
+            ins.addEventListener("click", () => focusIssue(sp.idx, "from-preview"));
+            block.appendChild(ins);
+          } else {
+            const decision = decisions[sp.idx] || "pending";
+            const mark = document.createElement("mark");
+            mark.className = `hl hl-${sp.severity}${decision !== "pending" ? ` ${decision}` : ""}${sp.idx === activeIssueIdx ? " active" : ""}`;
+            mark.dataset.issueIdx = String(sp.idx);
+            mark.title = `Suggestion: ${sp.issue.suggestion || ""}`;
+            mark.textContent = chunkText.slice(sp.start, sp.end);
+            mark.addEventListener("click", () => focusIssue(sp.idx, "from-preview"));
+            block.appendChild(mark);
+          }
           cursor = sp.end;
         }
         if (cursor < chunkText.length) {
@@ -463,6 +582,7 @@
 
         pane.appendChild(block);
       });
+      pane.scrollTop = prevScroll;
     }
 
     function focusIssue(idx, source) {
@@ -476,10 +596,10 @@
         }
       }
 
-      document.querySelectorAll("mark.hl.active").forEach((el) => el.classList.remove("active"));
+      document.querySelectorAll("mark.hl.active, ins.hl-applied.active").forEach((el) => el.classList.remove("active"));
       document.querySelectorAll(".issue.active").forEach((el) => el.classList.remove("active"));
 
-      const mark = document.querySelector(`mark.hl[data-issue-idx="${idx}"]`);
+      const mark = document.querySelector(`mark.hl[data-issue-idx="${idx}"], ins.hl-applied[data-issue-idx="${idx}"]`);
       const card = document.querySelector(`.issue[data-issue-idx="${idx}"]`);
       if (mark) {
         mark.classList.add("active");
@@ -513,9 +633,16 @@
     function renderPreviewState(data) {
       previewData = data;
       lastResult = null;
+      lastInputMeta = null;
       activeIssueIdx = null;
+      decisions = {};
+      viewMode = "original";
       renderStatChips(data);
       $("downloadBtn").classList.add("hidden");
+      $("downloadRevisedBtn").classList.add("hidden");
+      $("copyRevisedBtn").classList.add("hidden");
+      $("viewSwitch").classList.add("hidden");
+      $("bulkBar").classList.add("hidden");
       $("legend").classList.add("hidden");
       $("previewTitle").textContent = "Document Preview (Ready)";
       $("anchorStats").textContent = "Not proofread yet";
@@ -532,6 +659,45 @@
       list.appendChild(note);
 
       $("workspaceCard").classList.remove("hidden");
+    }
+
+    function updateEditorControls() {
+      const issues = lastResult?.issues || [];
+      let accepted = 0;
+      let dismissed = 0;
+      let hasErrors = false;
+      issues.forEach((it, idx) => {
+        if (it.severity === "error") hasErrors = true;
+        if (decisions[idx] === "accepted") accepted++;
+        else if (decisions[idx] === "dismissed") dismissed++;
+      });
+      const pending = Math.max(0, issues.length - accepted - dismissed);
+      $("decisionSummary").textContent = `Accepted: ${accepted} · Dismissed: ${dismissed} · Pending: ${pending}`;
+      $("acceptErrorsBtn").disabled = !hasErrors;
+      $("acceptAllBtn").disabled = issues.length === 0;
+      $("resetDecisionsBtn").disabled = accepted === 0 && dismissed === 0;
+      $("copyRevisedBtn").disabled = accepted === 0;
+      $("downloadRevisedBtn").disabled = accepted === 0;
+      $("copyRevisedBtn").textContent = accepted ? `Copy Revised (${accepted})` : "Copy Revised Text";
+      const pdfNote = lastInputMeta?.ext === ".pdf" ? " (.txt)" : "";
+      $("downloadRevisedBtn").textContent = accepted ? `Download Revised${pdfNote} (${accepted})` : `Download Revised${pdfNote}`;
+    }
+
+    function refreshEditorViews() {
+      if (!lastResult) return;
+      const chunks = lastResult.chunks || previewData?.chunks || [];
+      renderNarrative(chunks, lastResult.issues || []);
+      renderIssues();
+      updateEditorControls();
+    }
+
+    function setDecision(idx, nextState) {
+      if (decisions[idx] === nextState) {
+        delete decisions[idx];
+      } else {
+        decisions[idx] = nextState;
+      }
+      refreshEditorViews();
     }
 
     function renderFilterTabs() {
@@ -556,6 +722,8 @@
 
     function renderIssues() {
       const list = $("issuesList");
+      const paneBody = $("issuesPaneBody");
+      const prevScroll = paneBody.scrollTop;
       list.replaceChildren();
       const allIssues = lastResult?.issues || [];
       const indexed = allIssues
@@ -567,12 +735,14 @@
         empty.className = "sub";
         empty.textContent = "No issues in this view.";
         list.appendChild(empty);
+        paneBody.scrollTop = prevScroll;
         return;
       }
 
       indexed.forEach(({ issue, idx }) => {
+        const decision = decisions[idx] || "pending";
         const card = document.createElement("div");
-        card.className = `issue ${issue.severity || "suggestion"}${idx === activeIssueIdx ? " active" : ""}`;
+        card.className = `issue ${issue.severity || "suggestion"}${decision !== "pending" ? ` ${decision}` : ""}${idx === activeIssueIdx ? " active" : ""}`;
         card.dataset.issueIdx = String(idx);
         card.addEventListener("click", () => focusIssue(idx, "from-card"));
 
@@ -595,6 +765,27 @@
           left.appendChild(un);
         }
 
+        const actions = document.createElement("div");
+        actions.className = "issue-actions";
+
+        const acceptBtn = document.createElement("button");
+        acceptBtn.type = "button";
+        acceptBtn.className = `btn btn-secondary btn-sm btn-accept${decision === "accepted" ? " active" : ""}`;
+        acceptBtn.textContent = decision === "accepted" ? "Accepted" : "Accept";
+        acceptBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setDecision(idx, "accepted");
+        });
+
+        const dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.className = `btn btn-secondary btn-sm btn-dismiss${decision === "dismissed" ? " active" : ""}`;
+        dismissBtn.textContent = decision === "dismissed" ? "Dismissed" : "Dismiss";
+        dismissBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setDecision(idx, "dismissed");
+        });
+
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "btn btn-secondary btn-sm";
@@ -605,7 +796,8 @@
           copyBtn.textContent = "Copied";
           setTimeout(() => { copyBtn.textContent = "Copy fix"; }, 1200);
         });
-        head.append(left, copyBtn);
+        actions.append(acceptBtn, dismissBtn, copyBtn);
+        head.append(left, actions);
 
         const origLine = document.createElement("div");
         origLine.className = "diff-line";
@@ -632,16 +824,30 @@
         card.append(head, origLine, suggLine, reason);
         list.appendChild(card);
       });
+      paneBody.scrollTop = prevScroll;
+    }
+
+    function updateViewModeUI() {
+      document.querySelectorAll("#viewSwitch .tab").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.view === viewMode);
+      });
+      $("previewTitle").textContent = viewMode === "revised" ? "Revised Preview" : "Highlighted Narrative";
+      $("legend").classList.toggle("hidden", viewMode === "revised");
     }
 
     function renderProofreadResults(data) {
       lastResult = data;
       activeSeverity = "all";
       activeIssueIdx = null;
+      decisions = {};
+      viewMode = "original";
       renderStatChips(data);
       $("downloadBtn").classList.remove("hidden");
-      $("legend").classList.remove("hidden");
-      $("previewTitle").textContent = "Highlighted Narrative";
+      $("downloadRevisedBtn").classList.remove("hidden");
+      $("copyRevisedBtn").classList.remove("hidden");
+      $("viewSwitch").classList.remove("hidden");
+      $("bulkBar").classList.remove("hidden");
+      updateViewModeUI();
 
       const chunks = data.chunks || previewData?.chunks || [];
       renderNarrative(chunks, data.issues || []);
@@ -657,6 +863,7 @@
 
       renderFilterTabs();
       renderIssues();
+      updateEditorControls();
       $("workspaceCard").classList.remove("hidden");
     }
 
@@ -703,6 +910,9 @@
       selectedFile = file || null;
       previewData = null;
       lastResult = null;
+      lastInputMeta = null;
+      decisions = {};
+      viewMode = "original";
       if (!selectedFile) {
         $("filePill").classList.add("hidden");
         return;
@@ -747,17 +957,133 @@
       return lines.join("\n").trimEnd() + "\n";
     }
 
+    function triggerBlobDownload(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    document.querySelectorAll("#viewSwitch .tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!lastResult) return;
+        viewMode = btn.dataset.view;
+        updateViewModeUI();
+        const chunks = lastResult.chunks || previewData?.chunks || [];
+        renderNarrative(chunks, lastResult.issues || []);
+      });
+    });
+
+    $("acceptErrorsBtn").addEventListener("click", () => {
+      (lastResult?.issues || []).forEach((it, idx) => {
+        if (it.severity === "error" && decisions[idx] !== "dismissed") {
+          decisions[idx] = "accepted";
+        }
+      });
+      refreshEditorViews();
+    });
+
+    $("acceptAllBtn").addEventListener("click", () => {
+      (lastResult?.issues || []).forEach((_, idx) => {
+        if (decisions[idx] !== "dismissed") {
+          decisions[idx] = "accepted";
+        }
+      });
+      refreshEditorViews();
+    });
+
+    $("resetDecisionsBtn").addEventListener("click", () => {
+      decisions = {};
+      refreshEditorViews();
+    });
+
+    $("copyRevisedBtn").addEventListener("click", async () => {
+      if (!lastResult) return;
+      const text = buildRevisedTextFromChunks();
+      await navigator.clipboard.writeText(text);
+      $("copyRevisedBtn").textContent = "Copied!";
+      setTimeout(() => updateEditorControls(), 1200);
+    });
+
+    $("downloadRevisedBtn").addEventListener("click", async () => {
+      clearError();
+      if (!lastResult || !lastInputMeta) return;
+      const token = $("token").value.trim();
+      if (!token) return showError("Enter your API_TOKEN from .env first.");
+      const edits = getAcceptedEdits().map(({ issue }) => ({
+        original: issue.original,
+        suggestion: issue.suggestion,
+        chunk: issue.chunk || null,
+      }));
+      if (!edits.length) return;
+
+      $("downloadRevisedBtn").disabled = true;
+      $("statusText").textContent = "Generating revised file...";
+      try {
+        if (lastInputMeta.mode === "file" && lastInputMeta.file) {
+          const fd = new FormData();
+          fd.append("file", lastInputMeta.file);
+          fd.append("edits_json", JSON.stringify(edits));
+          const resp = await fetch("/v1/apply/file", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+            body: fd,
+          });
+          if (!resp.ok) {
+            const errData = await resp.json().catch(() => ({}));
+            showError(errData.detail || `Export failed (${resp.status}).`);
+            return;
+          }
+          const blob = await resp.blob();
+          const base = lastInputMeta.file.name.replace(/\.[^.]+$/, "");
+          const outExt = lastInputMeta.ext === ".pdf" ? ".txt" : (lastInputMeta.ext || ".txt");
+          const outName = `${base}-revised${outExt}`;
+          triggerBlobDownload(blob, outName);
+          const applied = resp.headers.get("X-Applied-Count") ?? edits.length;
+          const skipped = Number(resp.headers.get("X-Skipped-Count") || 0);
+          $("statusText").textContent = skipped
+            ? `Downloaded ${outName} (${applied} applied, ${skipped} skipped)`
+            : `Downloaded ${outName} (${applied} applied)`;
+        } else {
+          const resp = await fetch("/v1/apply", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ text: lastInputMeta.rawText, edits }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            showError(data.detail || `Export failed (${resp.status}).`);
+            return;
+          }
+          const fmt = lastInputMeta.format || "txt";
+          const ext = fmt === "plain" ? "txt" : fmt;
+          const outName = `proofread-revised.${ext}`;
+          triggerBlobDownload(new Blob([data.text], { type: "text/plain;charset=utf-8" }), outName);
+          $("statusText").textContent = data.skipped_count
+            ? `Downloaded ${outName} (${data.applied_count} applied, ${data.skipped_count} skipped)`
+            : `Downloaded ${outName} (${data.applied_count} applied)`;
+        }
+      } catch (err) {
+        showError(`Export error: ${err.message}`);
+      } finally {
+        if ($("statusText").textContent === "Generating revised file...") {
+          $("statusText").textContent = "";
+        }
+        updateEditorControls();
+      }
+    });
+
     $("downloadBtn").addEventListener("click", () => {
       if (!lastResult) return;
       const md = buildMarkdown(lastResult);
       const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
       const base = (lastResult.filename || "proofread").replace(/\.[^.]+$/, "");
-      a.href = url;
-      a.download = `${base}-report.md`;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `${base}-report.md`);
     });
 
     $("submitBtn").addEventListener("click", async () => {
@@ -769,6 +1095,7 @@
       const ignoreRaw = $("ignoreTerms").value.trim();
 
       let resp;
+      let pendingMeta;
       $("submitBtn").disabled = true;
       $("statusText").textContent = "Proofreading with Gemini (this may take 5–30s for multi-page papers)...";
       try {
@@ -777,6 +1104,12 @@
             showError("Choose a .docx, .pdf, .tex, .md, or .txt file first.");
             return;
           }
+          const extMatch = selectedFile.name.match(/(\.[^.]+)$/);
+          pendingMeta = {
+            mode: "file",
+            file: selectedFile,
+            ext: extMatch ? extMatch[1].toLowerCase() : ".txt",
+          };
           const fd = new FormData();
           fd.append("file", selectedFile);
           fd.append("dialect", $("dialect").value);
@@ -795,6 +1128,8 @@
             showError("Paste some text to proofread first.");
             return;
           }
+          const fmt = $("textFormat").value;
+          pendingMeta = { mode: "text", rawText: text, format: fmt };
           const ignoreList = ignoreRaw ? ignoreRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
           resp = await fetch("/v1/proofread", {
             method: "POST",
@@ -804,7 +1139,7 @@
             },
             body: JSON.stringify({
               text,
-              format: $("textFormat").value,
+              format: fmt,
               dialect: $("dialect").value,
               focus: $("focus").value,
               style_rules: styleRules || null,
@@ -819,6 +1154,7 @@
           showError(data.detail || `Request failed (${resp.status}).`);
           return;
         }
+        lastInputMeta = pendingMeta;
         renderProofreadResults(data);
       } catch (err) {
         showError(`Network error: ${err.message}`);

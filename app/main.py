@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from app.extractors import chunk_text, extract_text
+from app.extractors import (
+    SUPPORTED_EXTENSIONS,
+    chunk_text,
+    decode_text,
+    extract_pdf_text,
+    extract_text,
+)
 from app.gemini_client import GeminiError, proofread_chunks
+from app.patcher import apply_edits_to_docx, apply_edits_to_text
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
@@ -72,6 +81,21 @@ class ProofreadRequest(BaseModel):
     include_chunks: bool = Field(False, description="Include chunked text in response for inline highlighting.")
 
 
+class EditItem(BaseModel):
+    original: str = Field(..., min_length=1, description="Exact original text snippet to replace.")
+    suggestion: str = Field(..., description="Replacement text.")
+    chunk: int | None = Field(None, ge=1, description="Optional 1-based chunk index hint.")
+
+
+class ApplyRequest(BaseModel):
+    text: str = Field(..., min_length=1, description="Source text to patch.")
+    edits: list[EditItem] = Field(default_factory=list, max_length=1000, description="Accepted edits to apply.")
+
+
+_EDITS_ADAPTER = TypeAdapter(list[EditItem])
+_DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
 def _normalize_ignore_terms(raw: str | list[str] | None) -> list[str]:
     if not raw:
         return []
@@ -89,8 +113,8 @@ def _normalize_ignore_terms(raw: str | list[str] | None) -> list[str]:
     return cleaned
 
 
-async def _read_and_extract_upload(file: UploadFile, cfg: dict[str, Any]) -> tuple[str, str]:
-    """Validate upload byte size, extract readable text, and enforce max text limit."""
+async def _read_upload_bytes(file: UploadFile, cfg: dict[str, Any]) -> bytes:
+    """Read an uploaded file enforcing the configured byte limit."""
     max_bytes = cfg["max_file_bytes"]
     raw = await file.read(max_bytes + 1)
     if len(raw) > max_bytes:
@@ -98,6 +122,12 @@ async def _read_and_extract_upload(file: UploadFile, cfg: dict[str, Any]) -> tup
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"File exceeds {max_bytes // (1024 * 1024)} MB limit.",
         )
+    return raw
+
+
+async def _read_and_extract_upload(file: UploadFile, cfg: dict[str, Any]) -> tuple[str, str]:
+    """Validate upload byte size, extract readable text, and enforce max text limit."""
+    raw = await _read_upload_bytes(file, cfg)
 
     try:
         fmt, text = extract_text(file.filename or "", raw)
@@ -110,6 +140,18 @@ async def _read_and_extract_upload(file: UploadFile, cfg: dict[str, Any]) -> tup
             detail=f"Extracted text exceeds limit of {cfg['max_text_chars']} characters.",
         )
     return fmt, text
+
+
+def _content_disposition_for(filename: str | None, ext: str) -> str:
+    """Build a safe Content-Disposition attachment header for revised downloads."""
+    raw_stem = Path(filename or "paper").stem
+    clean_stem = re.sub(r'[\x00-\x1f"\\/;]+', "", raw_stem).strip() or "paper"
+    out_ext = ".txt" if ext == ".pdf" else ext
+    revised = f"{clean_stem}-revised{out_ext}"
+    ascii_name = revised.encode("ascii", "ignore").decode("ascii").strip() or f"paper-revised{out_ext}"
+    if ascii_name == revised:
+        return f'attachment; filename="{ascii_name}"'
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(revised)}"
 
 
 async def _run_proofread(
@@ -232,3 +274,85 @@ async def proofread_file(
     )
     result["filename"] = file.filename
     return result
+
+
+@app.post("/v1/apply", dependencies=[Depends(require_token)])
+async def apply_edits_text(body: ApplyRequest) -> dict[str, Any]:
+    """Apply accepted proofreading edits to raw text without calling Gemini."""
+    cfg = _config()
+    if len(body.text) > cfg["max_text_chars"]:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Text exceeds limit of {cfg['max_text_chars']} characters.",
+        )
+    res = apply_edits_to_text(
+        body.text,
+        [edit.model_dump() for edit in body.edits],
+        max_chunk_chars=cfg["max_chunk_chars"],
+    )
+    return {
+        "text": res.text,
+        "applied_count": res.applied_count,
+        "skipped_count": res.skipped_count,
+        "skipped": res.skipped,
+    }
+
+
+@app.post("/v1/apply/file", dependencies=[Depends(require_token)])
+async def apply_edits_file(
+    file: UploadFile = File(...),
+    edits_json: str = Form("[]"),
+) -> Response:
+    """Apply accepted proofreading edits to an uploaded paper and return the revised file."""
+    if len(edits_json) > 500_000:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="edits_json exceeds size limit.")
+    try:
+        parsed_edits = _EDITS_ADAPTER.validate_json(edits_json)
+    except ValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid edits_json payload.") from exc
+    if len(parsed_edits) > 1000:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="At most 1000 edits are allowed.")
+
+    cfg = _config()
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file type '{ext or 'none'}'. Allowed: {allowed}",
+        )
+
+    raw = await _read_upload_bytes(file, cfg)
+    edit_dicts = [edit.model_dump() for edit in parsed_edits]
+
+    try:
+        if ext == ".docx":
+            patched = apply_edits_to_docx(raw, edit_dicts, max_chunk_chars=cfg["max_chunk_chars"])
+            out_bytes = patched.content
+            applied, skipped = patched.applied_count, patched.skipped_count
+            media_type = _DOCX_MEDIA_TYPE
+        else:
+            source_text = extract_pdf_text(raw) if ext == ".pdf" else decode_text(raw)
+            if not source_text.strip():
+                raise ValueError("Document contains no readable text.")
+            if len(source_text) > cfg["max_text_chars"]:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail=f"Extracted text exceeds limit of {cfg['max_text_chars']} characters.",
+                )
+            patched_text = apply_edits_to_text(source_text, edit_dicts, max_chunk_chars=cfg["max_chunk_chars"])
+            out_bytes = patched_text.text.encode("utf-8")
+            applied, skipped = patched_text.applied_count, patched_text.skipped_count
+            media_type = "text/markdown; charset=utf-8" if ext == ".md" else "text/plain; charset=utf-8"
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return Response(
+        content=out_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": _content_disposition_for(file.filename, ext),
+            "X-Applied-Count": str(applied),
+            "X-Skipped-Count": str(skipped),
+        },
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -40,6 +41,16 @@ def format_markdown_report(data: dict) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _select_issues_to_apply(issues: list[dict], severity_mode: str) -> list[dict]:
+    if severity_mode == "error":
+        allowed = {"error"}
+    elif severity_mode == "warning":
+        allowed = {"error", "warning"}
+    else:
+        allowed = {"error", "warning", "suggestion"}
+    return [it for it in issues if it.get("severity") in allowed]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Proofread a paper (.docx, .pdf, .tex, .md, .txt) via localhost API.")
     parser.add_argument("file", type=Path, help="Path to the paper file.")
@@ -49,6 +60,14 @@ def main() -> int:
     parser.add_argument("--rules-file", type=Path, default=None, help="Optional file with custom style rules.")
     parser.add_argument("--ignore", default="", help="Comma-separated protected terms not to flag.")
     parser.add_argument("--out", type=Path, default=None, help="Optional path to save a Markdown report.")
+    parser.add_argument("--apply", action="store_true", help="Write a revised file with accepted fixes applied.")
+    parser.add_argument("--apply-out", type=Path, default=None, help="Output path for revised file (implies --apply).")
+    parser.add_argument(
+        "--apply-severity",
+        default="all",
+        choices=["all", "error", "warning"],
+        help="Issues to apply with --apply: all, error (errors only), or warning (errors + warnings).",
+    )
     args = parser.parse_args()
 
     token = os.getenv("API_TOKEN", "").strip()
@@ -95,6 +114,41 @@ def main() -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(format_markdown_report(data), encoding="utf-8")
         print(f"\nSaved report to {args.out}")
+
+    if args.apply or args.apply_out is not None:
+        selected = _select_issues_to_apply(data.get("issues", []), args.apply_severity)
+        if not selected and args.apply_out is None:
+            print("\nNo matching issues to apply.")
+            return 0
+        edits = [
+            {
+                "original": it["original"],
+                "suggestion": it["suggestion"],
+                "chunk": it.get("chunk"),
+            }
+            for it in selected
+        ]
+        with args.file.open("rb") as fh:
+            apply_resp = httpx.post(
+                f"{args.url.rstrip('/')}/v1/apply/file",
+                headers={"Authorization": f"Bearer {token}"},
+                files={"file": (args.file.name, fh)},
+                data={"edits_json": json.dumps(edits)},
+                timeout=60.0,
+            )
+        if apply_resp.status_code >= 400:
+            print(f"Apply error ({apply_resp.status_code}): {apply_resp.text}", file=sys.stderr)
+            return 1
+        if args.apply_out is not None:
+            out_path = args.apply_out
+        else:
+            out_ext = ".txt" if args.file.suffix.lower() == ".pdf" else args.file.suffix
+            out_path = args.file.with_name(f"{args.file.stem}-revised{out_ext}")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(apply_resp.content)
+        applied = apply_resp.headers.get("X-Applied-Count", str(len(edits)))
+        skipped = apply_resp.headers.get("X-Skipped-Count", "0")
+        print(f"\nSaved revised file to {out_path} ({applied} applied, {skipped} skipped)")
     return 0
 
 

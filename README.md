@@ -17,7 +17,7 @@ Copy-Item .env.example .env
 ```
 *(Or `uvicorn main:app ...` via the root entrypoint.)*
 
-- Web UI: `http://127.0.0.1:8000/` (instant file preview on drop, side-by-side highlighted narrative, issue cards, `.md` report download)
+- Web UI: `http://127.0.0.1:8000/` (instant file preview on drop, side-by-side highlighted narrative, Accept/Dismiss issue cards, live Revised Preview, revised `.docx`/`.tex`/`.md`/`.txt` & `.md` report downloads)
 - Swagger UI: `http://127.0.0.1:8000/docs` (click **Authorize**, enter your `API_TOKEN`, and test endpoints directly)
 
 ## 3. Use from the CLI
@@ -28,6 +28,9 @@ Optional flags:
 - `--rules-file rules.md` — custom style rules / manuscript guidelines
 - `--ignore "CIM-APP,FastAPI"` — comma-separated protected terms not to flag
 - `--out report.md` — save a formatted Markdown review report
+- `--apply` — write a revised copy with fixes applied (`paper-revised.docx`; `.txt` for `.pdf`)
+- `--apply-out revised.docx` — custom output path for the revised file (implies `--apply`)
+- `--apply-severity {all,error,warning}` — filter which severities `--apply` applies (default: `all`)
 
 ## Run tests
 ```powershell

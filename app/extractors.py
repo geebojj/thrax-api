@@ -13,6 +13,7 @@ from pypdf.errors import PdfReadError
 
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".tex", ".docx", ".pdf"}
 _WORD_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+_UNSAFE_XML_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 def extract_docx_text(raw_bytes: bytes) -> str:
@@ -22,6 +23,9 @@ def extract_docx_text(raw_bytes: bytes) -> str:
             xml_bytes = zf.read("word/document.xml")
     except (zipfile.BadZipFile, KeyError) as exc:
         raise ValueError("Invalid .docx file: missing word/document.xml") from exc
+
+    if _UNSAFE_XML_DECL_RE.search(xml_bytes):
+        raise ValueError("Unsupported XML declaration in .docx file.")
 
     root = ET.fromstring(xml_bytes)
     paragraphs: list[str] = []
@@ -54,7 +58,8 @@ def extract_pdf_text(raw_bytes: bytes) -> str:
     return "\n\n".join(pages)
 
 
-def _decode_text(raw_bytes: bytes) -> str:
+def decode_text(raw_bytes: bytes) -> str:
+    """Decode text bytes as UTF-8 with Latin-1 fallback."""
     try:
         return raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
@@ -78,7 +83,7 @@ def extract_text(filename: str, raw_bytes: bytes) -> tuple[str, str]:
     elif ext == ".pdf":
         text = extract_pdf_text(raw_bytes)
     else:
-        text = _decode_text(raw_bytes)
+        text = decode_text(raw_bytes)
         if ext == ".tex":
             text = _strip_latex_comments(text)
 
