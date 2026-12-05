@@ -17,7 +17,7 @@ Copy-Item .env.example .env
 ```
 *(Or `uvicorn main:app ...` via the root entrypoint.)*
 
-- Web UI: `http://127.0.0.1:8000/` (instant file preview on drop, saved style presets, chunk caching, side-by-side highlighted narrative, Accept/Dismiss issue cards, live Revised Preview, revised `.docx`/`.tex`/`.md`/`.txt` & `.md` report downloads)
+- Web UI: `http://127.0.0.1:8000/` (instant file preview on drop, live SSE chunk progress bar, saved style presets, chunk caching, side-by-side highlighted narrative, Accept/Dismiss issue cards, live Revised Preview, revised `.docx`/`.tex`/`.md`/`.txt` & `.md` report downloads)
 - Swagger UI: `http://127.0.0.1:8000/docs` (click **Authorize**, enter your `API_TOKEN`, and test endpoints directly)
 
 ## 3. Use from the CLI
@@ -29,6 +29,7 @@ Optional flags:
 - `--ignore "CIM-APP,FastAPI"` — comma-separated protected terms not to flag
 - `--config .thrax.json` — preset config JSON (auto-loads `.thrax.json` and `.thraxignore` from the current/file folder)
 - `--no-cache` — bypass server chunk cache for a fresh Gemini pass
+- `--stream` — stream live chunk-by-chunk progress while proofreading
 - `--out report.md` — save a formatted Markdown review report
 - `--apply` — write a revised copy with fixes applied (`paper-revised.docx`; `.txt` for `.pdf`)
 - `--apply-out revised.docx` — custom output path for the revised file (implies `--apply`)

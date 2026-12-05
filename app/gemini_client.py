@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, AsyncIterator
 
 import httpx
 
@@ -160,7 +160,7 @@ async def proofread_chunk(
     }
 
 
-async def proofread_chunks(
+async def iter_proofread_chunks(
     chunks: list[str],
     *,
     api_key: str,
@@ -176,15 +176,12 @@ async def proofread_chunks(
     chunk_delay_s: float = 0.4,
     max_retries: int = 3,
     retry_base_delay_s: float = 1.0,
-) -> dict[str, Any]:
-    """Proofread all chunks sequentially (gentle on free-tier RPM) and merge results."""
-    all_issues: list[dict[str, Any]] = []
-    summaries: list[str] = []
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield per-chunk proofread events sequentially with cache, retry, and fallback support."""
     total = len(chunks)
     ignored_set = {t.strip().lower() for t in (ignore_terms or []) if t.strip()}
     active_model = model
     fallback = (fallback_model or "").strip() or None
-    cache_hits = 0
     live_calls = 0
 
     def _cache_key(target_model: str, chunk_body: str) -> str:
@@ -202,9 +199,12 @@ async def proofread_chunks(
         for idx, chunk in enumerate(chunks, start=1):
             key = _cache_key(active_model, chunk)
             cached = cache.get(key) if cache is not None else None
+            chunk_cached = False
+            fallback_triggered = False
+
             if cached is not None:
                 result = cached
-                cache_hits += 1
+                chunk_cached = True
             else:
                 if live_calls > 0 and chunk_delay_s > 0:
                     await asyncio.sleep(chunk_delay_s)
@@ -229,28 +229,87 @@ async def proofread_chunks(
                     if not fallback or active_model == fallback:
                         raise
                     active_model = fallback
+                    fallback_triggered = True
                     fb_key = _cache_key(active_model, chunk)
                     fb_cached = cache.get(fb_key) if cache is not None else None
                     if fb_cached is not None:
                         result = fb_cached
-                        cache_hits += 1
+                        chunk_cached = True
                         from_fallback_cache = True
                     else:
                         live_calls += 1
                         result = await proofread_chunk(client, model=active_model, **call_kwargs)
                 if cache is not None and not from_fallback_cache:
                     cache.set(_cache_key(active_model, chunk), result["summary"], result["issues"])
-            if result["summary"]:
-                summaries.append(result["summary"])
+
+            chunk_issues: list[dict[str, Any]] = []
             for issue in result["issues"]:
                 if str(issue.get("original", "")).strip().lower() in ignored_set:
                     continue
-                issue["chunk"] = idx
-                all_issues.append(issue)
+                item = dict(issue)
+                item["chunk"] = idx
+                chunk_issues.append(item)
+
+            yield {
+                "chunk": idx,
+                "total": total,
+                "model_used": active_model,
+                "fallback_triggered": fallback_triggered,
+                "cached": chunk_cached,
+                "summary": result["summary"],
+                "issues": chunk_issues,
+            }
+
+
+async def proofread_chunks(
+    chunks: list[str],
+    *,
+    api_key: str,
+    model: str,
+    fmt: str,
+    dialect: str,
+    focus: str,
+    style_rules: str | None = None,
+    ignore_terms: list[str] | None = None,
+    fallback_model: str | None = None,
+    cache: ChunkCache | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    chunk_delay_s: float = 0.4,
+    max_retries: int = 3,
+    retry_base_delay_s: float = 1.0,
+) -> dict[str, Any]:
+    """Proofread all chunks sequentially (gentle on free-tier RPM) and merge results."""
+    all_issues: list[dict[str, Any]] = []
+    summaries: list[str] = []
+    active_model = model
+    cache_hits = 0
+
+    async for event in iter_proofread_chunks(
+        chunks,
+        api_key=api_key,
+        model=model,
+        fmt=fmt,
+        dialect=dialect,
+        focus=focus,
+        style_rules=style_rules,
+        ignore_terms=ignore_terms,
+        fallback_model=fallback_model,
+        cache=cache,
+        transport=transport,
+        chunk_delay_s=chunk_delay_s,
+        max_retries=max_retries,
+        retry_base_delay_s=retry_base_delay_s,
+    ):
+        active_model = event["model_used"]
+        if event["cached"]:
+            cache_hits += 1
+        if event["summary"]:
+            summaries.append(event["summary"])
+        all_issues.extend(event["issues"])
 
     return {
         "model_used": active_model,
-        "chunks_processed": total,
+        "chunks_processed": len(chunks),
         "cache_hits": cache_hits,
         "issue_count": len(all_issues),
         "summary": " ".join(summaries),

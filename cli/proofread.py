@@ -84,6 +84,74 @@ def _merge_ignore_terms(*sources: list[str] | str | None) -> list[str]:
     return merged
 
 
+def _stream_file_proofread(url: str, token: str, file_path: Path, form_data: dict) -> dict | None:
+    """Stream chunk progress via SSE and return the final proofread payload, or None on error."""
+    done_payload: dict | None = None
+    event_name = "message"
+    data_lines: list[str] = []
+
+    def _flush_event() -> tuple[bool, dict | None]:
+        nonlocal event_name, data_lines
+        if not data_lines:
+            event_name = "message"
+            return True, None
+        payload = json.loads("\n".join(data_lines))
+        cur_event = event_name
+        event_name = "message"
+        data_lines = []
+        if cur_event == "start":
+            print(
+                f"Streaming {payload.get('filename') or file_path.name} "
+                f"({payload.get('chunk_count', '?')} chunk(s), model: {payload.get('model', '?')})..."
+            )
+        elif cur_event == "chunk":
+            tag = "cached" if payload.get("cached") else ("fallback" if payload.get("fallback_triggered") else "live")
+            print(
+                f"  [{payload['chunk']}/{payload['total']}] {payload['model_used']} ({tag}) "
+                f"- {len(payload.get('issues', []))} issue(s)"
+            )
+        elif cur_event == "error":
+            print(f"Stream error: {payload.get('detail', 'Unknown error')}", file=sys.stderr)
+            return False, None
+        elif cur_event == "done":
+            return True, payload
+        return True, None
+
+    with file_path.open("rb") as fh:
+        with httpx.stream(
+            "POST",
+            f"{url.rstrip('/')}/v1/proofread/file/stream",
+            headers={"Authorization": f"Bearer {token}"},
+            files={"file": (file_path.name, fh)},
+            data=form_data,
+            timeout=httpx.Timeout(120.0, connect=15.0),
+        ) as resp:
+            if resp.status_code >= 400:
+                body = resp.read().decode("utf-8", errors="replace")
+                print(f"API error ({resp.status_code}): {body}", file=sys.stderr)
+                return None
+            for line in resp.iter_lines():
+                if not line:
+                    ok, payload = _flush_event()
+                    if not ok:
+                        return None
+                    if payload is not None:
+                        done_payload = payload
+                elif line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+            ok, payload = _flush_event()
+            if not ok:
+                return None
+            if payload is not None:
+                done_payload = payload
+
+    if done_payload is None:
+        print("Stream ended unexpectedly without a final result.", file=sys.stderr)
+    return done_payload
+
+
 def _select_issues_to_apply(issues: list[dict], severity_mode: str) -> list[dict]:
     if severity_mode == "error":
         allowed = {"error"}
@@ -104,6 +172,7 @@ def main() -> int:
     parser.add_argument("--rules-file", type=Path, default=None, help="Optional file with custom style rules.")
     parser.add_argument("--ignore", default="", help="Comma-separated protected terms not to flag.")
     parser.add_argument("--no-cache", action="store_true", help="Bypass server chunk cache for a fresh Gemini pass.")
+    parser.add_argument("--stream", action="store_true", help="Stream live chunk-by-chunk progress from /v1/proofread/file/stream.")
     parser.add_argument("--out", type=Path, default=None, help="Optional path to save a Markdown report.")
     parser.add_argument("--apply", action="store_true", help="Write a revised file with accepted fixes applied.")
     parser.add_argument("--apply-out", type=Path, default=None, help="Output path for revised file (implies --apply).")
@@ -165,20 +234,25 @@ def main() -> int:
     if no_cache:
         form_data["use_cache"] = "false"
 
-    with args.file.open("rb") as fh:
-        resp = httpx.post(
-            f"{url.rstrip('/')}/v1/proofread/file",
-            headers={"Authorization": f"Bearer {token}"},
-            files={"file": (args.file.name, fh)},
-            data=form_data,
-            timeout=180.0,
-        )
+    if args.stream:
+        data = _stream_file_proofread(url, token, args.file, form_data)
+        if data is None:
+            return 1
+    else:
+        with args.file.open("rb") as fh:
+            resp = httpx.post(
+                f"{url.rstrip('/')}/v1/proofread/file",
+                headers={"Authorization": f"Bearer {token}"},
+                files={"file": (args.file.name, fh)},
+                data=form_data,
+                timeout=180.0,
+            )
 
-    if resp.status_code >= 400:
-        print(f"API error ({resp.status_code}): {resp.text}", file=sys.stderr)
-        return 1
+        if resp.status_code >= 400:
+            print(f"API error ({resp.status_code}): {resp.text}", file=sys.stderr)
+            return 1
 
-    data = resp.json()
+        data = resp.json()
     cache_note = f" | Cached: {data['cache_hits']}/{data['chunks_processed']}" if data.get("cache_hits") else ""
     print(
         f"File: {data.get('filename')} | Words: {data['word_count']} | "

@@ -226,6 +226,19 @@
       background: #fff; border: 1px solid var(--border); border-radius: 8px;
       padding: 10px 12px; margin-bottom: 12px; font-size: 0.9rem;
     }
+    .progress-wrap { margin-top: 12px; }
+    .progress-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 0.84rem; margin-bottom: 6px; font-weight: 600;
+    }
+    .progress-track {
+      width: 100%; height: 8px; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 999px; overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%; width: 0%; background: var(--accent);
+      transition: width 0.2s ease;
+    }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -321,11 +334,19 @@
 
       <div class="actions">
         <button id="submitBtn" class="btn btn-primary" type="button">Proofread</button>
+        <button id="cancelBtn" class="btn btn-secondary btn-sm hidden" type="button">Cancel</button>
         <label style="display:inline-flex; align-items:center; gap:6px; margin:0; font-weight:500; cursor:pointer;">
           <input id="useCache" type="checkbox" checked style="width:auto;" /> Use chunk cache
         </label>
         <button id="clearCacheBtn" class="btn btn-secondary btn-sm" type="button">Clear Cache</button>
         <span id="statusText" class="sub"></span>
+      </div>
+      <div id="progressWrap" class="progress-wrap hidden">
+        <div class="progress-head">
+          <span id="progressLabel">Preparing...</span>
+          <span id="progressCount" class="sub">0%</span>
+        </div>
+        <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
       </div>
     </section>
 
@@ -396,6 +417,7 @@
     let activeSeverity = "all";
     let activeIssueIdx = null;
     let previewAbort = null;
+    let proofreadAbort = null;
     let matchedIssueSet = new Set();
     let decisions = {};
     let viewMode = "original";
@@ -780,6 +802,7 @@
       $("copyRevisedBtn").classList.add("hidden");
       $("viewSwitch").classList.add("hidden");
       $("bulkBar").classList.add("hidden");
+      $("progressWrap").classList.add("hidden");
       $("legend").classList.add("hidden");
       $("previewTitle").textContent = "Document Preview (Ready)";
       $("anchorStats").textContent = "Not proofread yet";
@@ -972,27 +995,16 @@
       $("legend").classList.toggle("hidden", viewMode === "revised");
     }
 
-    function renderProofreadResults(data) {
-      lastResult = data;
-      activeSeverity = "all";
-      activeIssueIdx = null;
-      decisions = {};
-      viewMode = "original";
-      renderStatChips(data);
-      $("downloadBtn").classList.remove("hidden");
-      $("downloadRevisedBtn").classList.remove("hidden");
-      $("copyRevisedBtn").classList.remove("hidden");
-      $("viewSwitch").classList.remove("hidden");
-      $("bulkBar").classList.remove("hidden");
-      updateViewModeUI();
-
-      const chunks = data.chunks || previewData?.chunks || [];
-      renderNarrative(chunks, data.issues || []);
-      const total = (data.issues || []).length;
+    function updateWorkspaceViews() {
+      if (!lastResult) return;
+      renderStatChips(lastResult);
+      const chunks = lastResult.chunks || previewData?.chunks || [];
+      renderNarrative(chunks, lastResult.issues || []);
+      const total = (lastResult.issues || []).length;
       $("anchorStats").textContent = total ? `${matchedIssueSet.size}/${total} highlighted in text` : "Clean";
 
-      if (data.summary) {
-        $("summaryBox").textContent = `Summary: ${data.summary}`;
+      if (lastResult.summary) {
+        $("summaryBox").textContent = `Summary: ${lastResult.summary}`;
         $("summaryBox").classList.remove("hidden");
       } else {
         $("summaryBox").classList.add("hidden");
@@ -1001,6 +1013,21 @@
       renderFilterTabs();
       renderIssues();
       updateEditorControls();
+    }
+
+    function renderProofreadResults(data) {
+      lastResult = data;
+      activeSeverity = "all";
+      activeIssueIdx = null;
+      decisions = {};
+      viewMode = "original";
+      $("downloadBtn").classList.remove("hidden");
+      $("downloadRevisedBtn").classList.remove("hidden");
+      $("copyRevisedBtn").classList.remove("hidden");
+      $("viewSwitch").classList.remove("hidden");
+      $("bulkBar").classList.remove("hidden");
+      updateViewModeUI();
+      updateWorkspaceViews();
       $("workspaceCard").classList.remove("hidden");
     }
 
@@ -1223,6 +1250,53 @@
       triggerBlobDownload(blob, `${base}-report.md`);
     });
 
+    function setProgress(done, total, label) {
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      $("progressWrap").classList.remove("hidden");
+      $("progressFill").style.width = `${pct}%`;
+      $("progressLabel").textContent = label;
+      $("progressCount").textContent = `${done}/${total} (${pct}%)`;
+    }
+
+    function parseSseBlock(block) {
+      let eventName = "message";
+      const dataLines = [];
+      for (const line of block.split("\n")) {
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+      }
+      if (!dataLines.length) return null;
+      return { eventName, payload: JSON.parse(dataLines.join("\n")) };
+    }
+
+    async function consumeSseStream(resp, onEvent) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let sep;
+        while ((sep = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          const parsed = parseSseBlock(block);
+          if (parsed) onEvent(parsed.eventName, parsed.payload);
+        }
+      }
+      buffer += decoder.decode().replace(/\r\n/g, "\n");
+      if (buffer.trim()) {
+        const parsed = parseSseBlock(buffer);
+        if (parsed) onEvent(parsed.eventName, parsed.payload);
+      }
+    }
+
+    $("cancelBtn").addEventListener("click", () => {
+      if (proofreadAbort) proofreadAbort.abort();
+    });
+
     $("submitBtn").addEventListener("click", async () => {
       clearError();
       const token = $("token").value.trim();
@@ -1233,8 +1307,13 @@
 
       let resp;
       let pendingMeta;
+      if (proofreadAbort) proofreadAbort.abort();
+      proofreadAbort = new AbortController();
+
       $("submitBtn").disabled = true;
-      $("statusText").textContent = "Proofreading with Gemini (this may take 5–30s for multi-page papers)...";
+      $("cancelBtn").classList.remove("hidden");
+      $("progressWrap").classList.add("hidden");
+      $("statusText").textContent = "Connecting to stream...";
       try {
         if (mode === "file") {
           if (!selectedFile) {
@@ -1255,10 +1334,11 @@
           fd.append("use_cache", $("useCache").checked ? "true" : "false");
           if (styleRules) fd.append("style_rules", styleRules);
           if (ignoreRaw) fd.append("ignore_terms", ignoreRaw);
-          resp = await fetch("/v1/proofread/file", {
+          resp = await fetch("/v1/proofread/file/stream", {
             method: "POST",
             headers: { Authorization: `Bearer ${token}` },
             body: fd,
+            signal: proofreadAbort.signal,
           });
         } else {
           const text = $("rawText").value.trim();
@@ -1269,7 +1349,7 @@
           const fmt = $("textFormat").value;
           pendingMeta = { mode: "text", rawText: text, format: fmt };
           const ignoreList = ignoreRaw ? ignoreRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
-          resp = await fetch("/v1/proofread", {
+          resp = await fetch("/v1/proofread/stream", {
             method: "POST",
             headers: {
               Authorization: `Bearer ${token}`,
@@ -1285,21 +1365,86 @@
               include_chunks: true,
               use_cache: $("useCache").checked,
             }),
+            signal: proofreadAbort.signal,
           });
         }
 
-        const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          showError(data.detail || `Request failed (${resp.status}).`);
+          const errData = await resp.json().catch(() => ({}));
+          showError(errData.detail || `Request failed (${resp.status}).`);
           return;
         }
-        lastInputMeta = pendingMeta;
-        renderProofreadResults(data);
+
+        const contentType = resp.headers.get("content-type") || "";
+        if (!contentType.includes("text/event-stream") || !resp.body) {
+          const data = await resp.json().catch(() => ({}));
+          lastInputMeta = pendingMeta;
+          renderProofreadResults(data);
+          return;
+        }
+
+        const summaries = [];
+        let streamHadError = false;
+        await consumeSseStream(resp, (eventName, ev) => {
+          if (eventName === "start") {
+            lastInputMeta = pendingMeta;
+            renderProofreadResults({
+              ...ev,
+              model_used: ev.model,
+              chunks_processed: 0,
+              cache_hits: 0,
+              issue_count: 0,
+              summary: "",
+              issues: [],
+              chunks: ev.chunks || previewData?.chunks || [],
+            });
+            setProgress(0, ev.chunk_count || 0, `Starting (${ev.model || "Gemini"})...`);
+            $("statusText").textContent = "Proofreading chunks...";
+          } else if (eventName === "chunk" && lastResult) {
+            if (ev.summary) summaries.push(ev.summary);
+            lastResult.model_used = ev.model_used;
+            lastResult.chunks_processed = ev.chunk;
+            if (ev.cached) lastResult.cache_hits = (lastResult.cache_hits || 0) + 1;
+            lastResult.issues = lastResult.issues.concat(ev.issues || []);
+            lastResult.issue_count = lastResult.issues.length;
+            lastResult.summary = summaries.join(" ");
+            const tag = ev.cached ? " (cached)" : ev.fallback_triggered ? ` (fallback: ${ev.model_used})` : "";
+            setProgress(ev.chunk, ev.total, `Chunk ${ev.chunk} of ${ev.total} · ${ev.model_used}${tag}`);
+            updateWorkspaceViews();
+          } else if (eventName === "done") {
+            lastInputMeta = pendingMeta;
+            const prevChunks = lastResult?.chunks || previewData?.chunks || [];
+            if (!lastResult) {
+              renderProofreadResults({ ...ev, chunks: ev.chunks || prevChunks });
+            } else {
+              lastResult = { ...ev, chunks: ev.chunks || prevChunks };
+              updateWorkspaceViews();
+            }
+            setProgress(ev.chunks_processed || 0, ev.chunks_processed || 0, `Done · ${ev.model_used || ""}`);
+            $("statusText").textContent = ev.cache_hits
+              ? `Done (${ev.cache_hits}/${ev.chunks_processed} from cache).`
+              : "Done.";
+          } else if (eventName === "error") {
+            streamHadError = true;
+            showError(ev.detail || "Proofread stream failed.");
+          }
+        });
+        if (streamHadError) {
+          $("statusText").textContent = "Stopped on error (partial results kept).";
+        }
       } catch (err) {
-        showError(`Network error: ${err.message}`);
+        if (err.name === "AbortError") {
+          $("statusText").textContent = "Cancelled (partial results kept).";
+        } else {
+          showError(`Network error: ${err.message}`);
+        }
       } finally {
+        proofreadAbort = null;
         $("submitBtn").disabled = false;
-        $("statusText").textContent = "";
+        $("cancelBtn").classList.add("hidden");
+        if ($("statusText").textContent === "Connecting to stream...") {
+          $("statusText").textContent = "";
+        }
       }
     });
   </script>

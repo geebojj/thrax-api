@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+import json
 import os
 import re
 from pathlib import Path
@@ -11,7 +13,7 @@ from urllib.parse import quote
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
@@ -23,7 +25,7 @@ from app.extractors import (
     extract_pdf_text,
     extract_text,
 )
-from app.gemini_client import GeminiError, proofread_chunks
+from app.gemini_client import GeminiError, iter_proofread_chunks, proofread_chunks
 from app.patcher import apply_edits_to_docx, apply_edits_to_text
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -169,17 +171,7 @@ def _content_disposition_for(filename: str | None, ext: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(revised)}"
 
 
-async def _run_proofread(
-    text: str,
-    fmt: str,
-    dialect: str,
-    focus: str,
-    *,
-    style_rules: str | None = None,
-    ignore_terms: list[str] | None = None,
-    include_chunks: bool = False,
-    use_cache: bool = True,
-) -> dict[str, Any]:
+def _prepare_proofread(text: str, *, use_cache: bool) -> tuple[dict[str, Any], list[str], ChunkCache | None]:
     cfg = _config()
     if not cfg["gemini_api_key"]:
         raise HTTPException(
@@ -191,9 +183,27 @@ async def _run_proofread(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"Extracted text exceeds limit of {cfg['max_text_chars']} characters.",
         )
-
     chunks = chunk_text(text, max_chars=cfg["max_chunk_chars"])
     cache = _get_cache(cfg) if use_cache else None
+    return cfg, chunks, cache
+
+
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+async def _run_proofread(
+    text: str,
+    fmt: str,
+    dialect: str,
+    focus: str,
+    *,
+    style_rules: str | None = None,
+    ignore_terms: list[str] | None = None,
+    include_chunks: bool = False,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    cfg, chunks, cache = _prepare_proofread(text, use_cache=use_cache)
     try:
         result = await proofread_chunks(
             chunks,
@@ -221,6 +231,90 @@ async def _run_proofread(
     if include_chunks:
         payload["chunks"] = chunks
     return payload
+
+
+def _stream_proofread(
+    text: str,
+    fmt: str,
+    dialect: str,
+    focus: str,
+    *,
+    filename: str | None = None,
+    style_rules: str | None = None,
+    ignore_terms: list[str] | None = None,
+    include_chunks: bool = False,
+    use_cache: bool = True,
+) -> StreamingResponse:
+    cfg, chunks, cache = _prepare_proofread(text, use_cache=use_cache)
+    base_meta: dict[str, Any] = {
+        "format": fmt,
+        "dialect": dialect,
+        "focus": focus,
+        "char_count": len(text),
+        "word_count": len(text.split()),
+    }
+    if filename is not None:
+        base_meta["filename"] = filename
+
+    async def event_stream():
+        start_payload: dict[str, Any] = {
+            **base_meta,
+            "chunk_count": len(chunks),
+            "model": cfg["gemini_model"],
+        }
+        if include_chunks:
+            start_payload["chunks"] = chunks
+        yield _sse_event("start", start_payload)
+
+        all_issues: list[dict[str, Any]] = []
+        summaries: list[str] = []
+        active_model = cfg["gemini_model"]
+        cache_hits = 0
+
+        try:
+            async for event in iter_proofread_chunks(
+                chunks,
+                api_key=cfg["gemini_api_key"],
+                model=cfg["gemini_model"],
+                fallback_model=cfg["gemini_fallback_model"],
+                fmt=fmt,
+                dialect=dialect,
+                focus=focus,
+                style_rules=style_rules,
+                ignore_terms=ignore_terms,
+                cache=cache,
+            ):
+                active_model = event["model_used"]
+                if event["cached"]:
+                    cache_hits += 1
+                if event["summary"]:
+                    summaries.append(event["summary"])
+                all_issues.extend(event["issues"])
+                yield _sse_event("chunk", event)
+        except asyncio.CancelledError:
+            return
+        except GeminiError as exc:
+            yield _sse_event("error", {"detail": str(exc)})
+            return
+
+        done_payload: dict[str, Any] = {
+            **base_meta,
+            "model_used": active_model,
+            "chunks_processed": len(chunks),
+            "cache_hits": cache_hits,
+            "issue_count": len(all_issues),
+            "summary": " ".join(summaries),
+            "issues": all_issues,
+        }
+        if include_chunks:
+            done_payload["chunks"] = chunks
+        yield _sse_event("done", done_payload)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 _UI_FILE = Path(__file__).with_name("static") / "index.html"
@@ -289,6 +383,30 @@ async def proofread_text(body: ProofreadRequest) -> dict[str, Any]:
     )
 
 
+@app.post("/v1/proofread/stream", dependencies=[Depends(require_token)])
+async def proofread_text_stream(body: ProofreadRequest) -> StreamingResponse:
+    """Stream chunk-by-chunk proofreading progress and issues via SSE."""
+    cleaned = body.text.strip()
+    if not cleaned:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Text must not be empty.")
+    return _stream_proofread(
+        cleaned,
+        body.format,
+        body.dialect,
+        body.focus,
+        style_rules=body.style_rules,
+        ignore_terms=_normalize_ignore_terms(body.ignore_terms),
+        include_chunks=body.include_chunks,
+        use_cache=body.use_cache,
+    )
+
+
+async def _extract_proofread_file(file: UploadFile, style_rules: str | None) -> tuple[str, str]:
+    if style_rules is not None and len(style_rules) > 4000:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="style_rules exceeds 4000 characters.")
+    return await _read_and_extract_upload(file, _config())
+
+
 @app.post("/v1/proofread/file", dependencies=[Depends(require_token)])
 async def proofread_file(
     file: UploadFile = File(...),
@@ -299,10 +417,7 @@ async def proofread_file(
     include_chunks: bool = Form(False),
     use_cache: bool = Form(True),
 ) -> dict[str, Any]:
-    if style_rules is not None and len(style_rules) > 4000:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="style_rules exceeds 4000 characters.")
-
-    fmt, text = await _read_and_extract_upload(file, _config())
+    fmt, text = await _extract_proofread_file(file, style_rules)
     result = await _run_proofread(
         text,
         fmt,
@@ -315,6 +430,31 @@ async def proofread_file(
     )
     result["filename"] = file.filename
     return result
+
+
+@app.post("/v1/proofread/file/stream", dependencies=[Depends(require_token)])
+async def proofread_file_stream(
+    file: UploadFile = File(...),
+    dialect: Dialect = Form("en-US"),
+    focus: Focus = Form("academic"),
+    style_rules: str | None = Form(None),
+    ignore_terms: str = Form(""),
+    include_chunks: bool = Form(False),
+    use_cache: bool = Form(True),
+) -> StreamingResponse:
+    """Stream chunk-by-chunk file proofreading progress and issues via SSE."""
+    fmt, text = await _extract_proofread_file(file, style_rules)
+    return _stream_proofread(
+        text,
+        fmt,
+        dialect,
+        focus,
+        filename=file.filename,
+        style_rules=style_rules,
+        ignore_terms=_normalize_ignore_terms(ignore_terms),
+        include_chunks=include_chunks,
+        use_cache=use_cache,
+    )
 
 
 @app.post("/v1/apply", dependencies=[Depends(require_token)])

@@ -962,3 +962,147 @@ def test_cli_loads_thrax_config_thraxignore_and_no_cache(tmp_path, monkeypatch: 
     assert posted["data"]["style_rules"] == "Use IEEE style."
     assert posted["data"]["ignore_terms"] == "PyTorch,CIM-APP,FastAPI,JAX"
     assert posted["data"]["use_cache"] == "false"
+
+
+def _parse_sse_events(body: str) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    for block in body.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_stream_endpoints_emit_sse_events_and_handle_errors(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("MAX_CHUNK_CHARS", "500")
+
+    client = TestClient(main.app)
+    assert client.post("/v1/proofread/stream", json={"text": "Test."}).status_code == 401
+    assert client.post("/v1/proofread/file/stream", files={"file": ("a.txt", b"Test.", "text/plain")}).status_code == 401
+
+    async def fake_iter(chunks, **kwargs):
+        for idx, _chunk in enumerate(chunks, start=1):
+            yield {
+                "chunk": idx,
+                "total": len(chunks),
+                "model_used": "gemini-3.8-flash",
+                "fallback_triggered": False,
+                "cached": idx == 1,
+                "summary": f"Part {idx}.",
+                "issues": [
+                    {
+                        "original": f"word{idx}",
+                        "suggestion": f"fixed{idx}",
+                        "category": "spelling",
+                        "severity": "error",
+                        "reason": "Typo.",
+                        "chunk": idx,
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(main, "iter_proofread_chunks", fake_iter)
+
+    para1 = "A" * 350 + " word1."
+    para2 = "B" * 350 + " word2."
+    resp = client.post(
+        "/v1/proofread/stream",
+        headers={"Authorization": "Bearer secret-token"},
+        json={"text": f"{para1}\n\n{para2}", "include_chunks": True},
+    )
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    events = _parse_sse_events(resp.text)
+    assert [name for name, _ in events] == ["start", "chunk", "chunk", "done"]
+    assert events[0][1]["chunk_count"] == 2
+    assert len(events[0][1]["chunks"]) == 2
+    assert events[1][1]["cached"] is True
+    assert events[3][1]["cache_hits"] == 1
+    assert events[3][1]["issue_count"] == 2
+
+    file_resp = client.post(
+        "/v1/proofread/file/stream",
+        headers={"Authorization": "Bearer secret-token"},
+        files={"file": ("paper.txt", f"{para1}\n\n{para2}".encode("utf-8"), "text/plain")},
+    )
+    assert file_resp.status_code == 200
+    file_events = _parse_sse_events(file_resp.text)
+    assert file_events[0][1]["filename"] == "paper.txt"
+    assert file_events[-1][0] == "done"
+    assert file_events[-1][1]["filename"] == "paper.txt"
+
+    async def failing_iter(chunks, **kwargs):
+        yield {
+            "chunk": 1,
+            "total": len(chunks),
+            "model_used": "gemini-3.8-flash",
+            "fallback_triggered": False,
+            "cached": False,
+            "summary": "Ok.",
+            "issues": [],
+        }
+        raise gemini_client.GeminiError("Gemini quota exhausted.")
+
+    monkeypatch.setattr(main, "iter_proofread_chunks", failing_iter)
+    err_resp = client.post(
+        "/v1/proofread/stream",
+        headers={"Authorization": "Bearer secret-token"},
+        json={"text": f"{para1}\n\n{para2}"},
+    )
+    err_events = _parse_sse_events(err_resp.text)
+    assert [name for name, _ in err_events] == ["start", "chunk", "error"]
+    assert "quota exhausted" in err_events[-1][1]["detail"]
+
+
+def test_ui_includes_stream_progress_and_cli_stream_works(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    client = TestClient(main.app)
+    html = client.get("/").text
+    assert "/v1/proofread/file/stream" in html
+    assert "/v1/proofread/stream" in html
+    assert "progressWrap" in html
+    assert "cancelBtn" in html
+
+    paper = tmp_path / "draft.md"
+    paper.write_text("Teh draft.", encoding="utf-8")
+    out_md = tmp_path / "report.md"
+
+    sse_lines = [
+        'event: start',
+        'data: {"filename": "draft.md", "chunk_count": 1, "model": "gemini-3.8-flash"}',
+        "",
+        'event: chunk',
+        'data: {"chunk": 1, "total": 1, "model_used": "gemini-3.8-flash", "cached": false, "fallback_triggered": false, "summary": "Fixed.", "issues": [{"original": "Teh", "suggestion": "The", "category": "spelling", "severity": "error", "reason": "Typo.", "chunk": 1}]}',
+        "",
+        'event: done',
+        'data: {"filename": "draft.md", "format": "md", "dialect": "en-US", "focus": "academic", "word_count": 2, "chunks_processed": 1, "cache_hits": 0, "issue_count": 1, "summary": "Fixed.", "issues": [{"original": "Teh", "suggestion": "The", "category": "spelling", "severity": "error", "reason": "Typo.", "chunk": 1}]}',
+        "",
+    ]
+
+    class FakeStreamCtx:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @staticmethod
+        def iter_lines():
+            return iter(sse_lines)
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setattr(proofread_cli.httpx, "stream", lambda *args, **kwargs: FakeStreamCtx())
+    monkeypatch.setattr("sys.argv", ["proofread_cli.py", str(paper), "--stream", "--out", str(out_md)])
+    assert proofread_cli.main() == 0
+    assert "`Teh`" in out_md.read_text(encoding="utf-8")
