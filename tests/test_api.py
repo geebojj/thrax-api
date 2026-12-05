@@ -14,6 +14,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app import gemini_client, main
 from app.cache import ChunkCache, make_cache_key
+from app.consistency import detect_cross_chunk_consistency, merge_summaries
 from app.extractors import chunk_text, extract_text
 from app.patcher import apply_edits_to_docx, apply_edits_to_text
 from cli import proofread as proofread_cli
@@ -1205,3 +1206,118 @@ def test_pdf_cleans_hyphenation_wrapped_lines_and_repeated_headers():
     assert "algorithmic approach." in text
     assert "improves throughput significantly." in text
     assert "\n1\n" not in text and not text.endswith("\n3")
+
+
+def test_cross_chunk_consistency_and_summary_dedup():
+    chunks = [
+        "We built a real-time engine in PyTorch to analyze logs. Also visit https://example.com/realtime.",
+        "Our real-time pipeline uses PyTorch and PYTORCH modules. We will analyze more.",
+        "Later, realtime checks in Pytorch help analyse edge cases.",
+    ]
+    findings = detect_cross_chunk_consistency(
+        chunks,
+        dialect="en-US",
+        existing_issues=[{"chunk": 3, "original": "analyse edge", "suggestion": "analyze edge"}],
+    )
+    originals = [item["original"] for item in findings]
+    suggestions = [item["suggestion"] for item in findings]
+    # Catches "realtime" -> "real-time" and "Pytorch" -> "PyTorch" in chunk 3
+    assert any("realtime" in orig and "real-time" in sug for orig, sug in zip(originals, suggestions))
+    assert any("Pytorch" in orig and "PyTorch" in sug for orig, sug in zip(originals, suggestions))
+    # Skips URL "/realtime", ALL-CAPS "PYTORCH", and already-flagged "analyse"
+    assert not any("example.com" in orig for orig in originals)
+    assert not any("PYTORCH" in orig for orig in originals)
+    assert not any("analyse" in orig for orig in originals)
+
+    # All emitted consistency edits apply cleanly back onto chunk 3 text
+    patched = apply_edits_to_text(chunks[2], findings)
+    assert patched.applied_count == len(findings)
+    assert "real-time" in patched.text
+    assert "PyTorch" in patched.text
+
+    # Summary deduplication drops boilerplate repeats & contradictory clean notes
+    summary = merge_summaries(
+        [
+            "No issues found.",
+            "Minor grammar fixes needed. Check punctuation.",
+            "Minor grammar fixes needed. Clear overall.",
+        ],
+        findings,
+        chunks_processed=3,
+    )
+    assert summary.count("Minor grammar fixes needed.") == 1
+    assert "No issues found." not in summary
+    assert "cross-chunk consistency" in summary
+
+
+@pytest.mark.anyio
+async def test_proofread_chunks_and_stream_include_consistency_and_clean_summary(monkeypatch: pytest.MonkeyPatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "summary": "Generally well written.",
+                                        "issues": [],
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        return httpx.Response(200, json=body)
+
+    res = await gemini_client.proofread_chunks(
+        [
+            "The system uses real-time tracking to analyze data.",
+            "Another section tests realtime tracking for users.",
+        ],
+        api_key="fake-key",
+        model="gemini-3.8-flash",
+        fmt="txt",
+        dialect="en-US",
+        focus="academic",
+        transport=httpx.MockTransport(handler),
+        chunk_delay_s=0.0,
+    )
+    assert res["issue_count"] == 1
+    assert res["issues"][0]["category"] == "consistency"
+    assert res["issues"][0]["chunk"] == 2
+    assert res["summary"].count("Generally well written.") == 1
+    assert "consistency" in res["summary"]
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("MAX_CHUNK_CHARS", "500")
+
+    async def fake_iter(chunks, **kwargs):
+        for idx, _c in enumerate(chunks, start=1):
+            yield {
+                "chunk": idx,
+                "total": len(chunks),
+                "model_used": "gemini-3.8-flash",
+                "fallback_triggered": False,
+                "cached": False,
+                "summary": "Good prose.",
+                "issues": [],
+            }
+
+    monkeypatch.setattr(main, "iter_proofread_chunks", fake_iter)
+    client = TestClient(main.app)
+    p1 = ("A " * 200) + "real-time pipeline."
+    p2 = ("B " * 200) + "realtime pipeline."
+    resp = client.post(
+        "/v1/proofread/stream",
+        headers={"Authorization": "Bearer secret-token"},
+        json={"text": f"{p1}\n\n{p2}"},
+    )
+    events = _parse_sse_events(resp.text)
+    assert [name for name, _ in events] == ["start", "chunk", "chunk", "consistency", "done"]
+    assert events[3][1]["issues"][0]["category"] == "consistency"
+    assert events[4][1]["summary"].count("Good prose.") == 1

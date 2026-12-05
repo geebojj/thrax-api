@@ -18,6 +18,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from app.cache import ChunkCache
+from app.consistency import finalize_results
 from app.extractors import (
     SUPPORTED_EXTENSIONS,
     chunk_text,
@@ -297,14 +298,24 @@ def _stream_proofread(
             yield _sse_event("error", {"detail": str(exc)})
             return
 
+        final_issues, consistency_issues, final_summary = finalize_results(
+            chunks,
+            summaries,
+            all_issues,
+            dialect=dialect,
+            ignore_terms=ignore_terms,
+        )
+        if consistency_issues:
+            yield _sse_event("consistency", {"issues": consistency_issues})
+
         done_payload: dict[str, Any] = {
             **base_meta,
             "model_used": active_model,
             "chunks_processed": len(chunks),
             "cache_hits": cache_hits,
-            "issue_count": len(all_issues),
-            "summary": " ".join(summaries),
-            "issues": all_issues,
+            "issue_count": len(final_issues),
+            "summary": final_summary,
+            "issues": final_issues,
         }
         if include_chunks:
             done_payload["chunks"] = chunks

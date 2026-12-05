@@ -110,6 +110,8 @@ def _stream_file_proofread(url: str, token: str, file_path: Path, form_data: dic
                 f"  [{payload['chunk']}/{payload['total']}] {payload['model_used']} ({tag}) "
                 f"- {len(payload.get('issues', []))} issue(s)"
             )
+        elif cur_event == "consistency":
+            print(f"  [consistency] +{len(payload.get('issues', []))} cross-chunk issue(s)")
         elif cur_event == "error":
             print(f"Stream error: {payload.get('detail', 'Unknown error')}", file=sys.stderr)
             return False, None

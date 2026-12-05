@@ -9,6 +9,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from app.cache import ChunkCache, make_cache_key
+from app.consistency import deduplicate_issues, finalize_results
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -250,6 +251,8 @@ async def iter_proofread_chunks(
                 item["chunk"] = idx
                 chunk_issues.append(item)
 
+            chunk_issues = deduplicate_issues(chunk_issues)
+
             yield {
                 "chunk": idx,
                 "total": total,
@@ -307,11 +310,19 @@ async def proofread_chunks(
             summaries.append(event["summary"])
         all_issues.extend(event["issues"])
 
+    final_issues, _, final_summary = finalize_results(
+        chunks,
+        summaries,
+        all_issues,
+        dialect=dialect,
+        ignore_terms=ignore_terms,
+    )
+
     return {
         "model_used": active_model,
         "chunks_processed": len(chunks),
         "cache_hits": cache_hits,
-        "issue_count": len(all_issues),
-        "summary": " ".join(summaries),
-        "issues": all_issues,
+        "issue_count": len(final_issues),
+        "summary": final_summary,
+        "issues": final_issues,
     }

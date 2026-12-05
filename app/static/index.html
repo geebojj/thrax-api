@@ -1411,6 +1411,10 @@
             const tag = ev.cached ? " (cached)" : ev.fallback_triggered ? ` (fallback: ${ev.model_used})` : "";
             setProgress(ev.chunk, ev.total, `Chunk ${ev.chunk} of ${ev.total} · ${ev.model_used}${tag}`);
             updateWorkspaceViews();
+          } else if (eventName === "consistency" && lastResult) {
+            lastResult.issues = lastResult.issues.concat(ev.issues || []);
+            lastResult.issue_count = lastResult.issues.length;
+            updateWorkspaceViews();
           } else if (eventName === "done") {
             lastInputMeta = pendingMeta;
             const prevChunks = lastResult?.chunks || previewData?.chunks || [];
