@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 
+from app.config import get_config
 from app.gemini_client import iter_proofread_chunks, proofread_chunks
 from app.routers import apply, cache, extract, proofread, system
 
@@ -36,6 +38,26 @@ app = FastAPI(
     description="Personal localhost/private paper-proofreading API for .docx, .pdf, .tex, .md, and .txt files.",
     openapi_tags=_OPENAPI_TAGS,
 )
+
+_cors_origins = get_config()["cors_origins"]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Gemini-Key"],
+        expose_headers=["Content-Disposition", "X-Applied-Count", "X-Skipped-Count"],
+    )
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
 
 app.include_router(proofread.router)
 app.include_router(apply.router)

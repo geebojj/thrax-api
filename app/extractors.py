@@ -16,12 +16,45 @@ _WORD_NS_URI = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _WORD_NS = {"w": _WORD_NS_URI}
 _UNSAFE_XML_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _SKIP_NOTE_TYPES = {"separator", "continuationSeparator"}
+DEFAULT_MAX_DOCX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 
 
 def validate_xml_bytes(xml_bytes: bytes) -> None:
     """Reject XML containing DOCTYPE or ENTITY declarations."""
     if _UNSAFE_XML_DECL_RE.search(xml_bytes):
         raise ValueError("Unsupported XML declaration in .docx file.")
+
+
+def read_docx_entries(
+    raw_bytes: bytes,
+    *,
+    only_parts: set[str] | None = None,
+    max_uncompressed_bytes: int = DEFAULT_MAX_DOCX_UNCOMPRESSED_BYTES,
+) -> list[tuple[zipfile.ZipInfo, bytes]]:
+    """Read `.docx` ZIP entries while guarding against decompressed ZIP bombs."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            infos = zf.infolist()
+            if "word/document.xml" not in {info.filename for info in infos}:
+                raise ValueError("Invalid .docx file: missing word/document.xml")
+
+            selected = [info for info in infos if only_parts is None or info.filename in only_parts]
+            if sum(max(0, info.file_size) for info in selected) > max_uncompressed_bytes:
+                raise ValueError("Uncompressed .docx contents exceed safety size limit.")
+
+            entries: list[tuple[zipfile.ZipInfo, bytes]] = []
+            total_read = 0
+            for info in selected:
+                remaining = max_uncompressed_bytes - total_read
+                with zf.open(info, "r") as zfh:
+                    data = zfh.read(remaining + 1)
+                if len(data) > remaining:
+                    raise ValueError("Uncompressed .docx contents exceed safety size limit.")
+                total_read += len(data)
+                entries.append((info, data))
+            return entries
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Invalid .docx file: missing word/document.xml") from exc
 
 
 def _local_name(tag: str) -> str:
@@ -59,19 +92,24 @@ def _collect_non_nested_paragraphs(container: ET.Element) -> list[str]:
     return paragraphs
 
 
-def extract_docx_text(raw_bytes: bytes) -> str:
+def extract_docx_text(
+    raw_bytes: bytes,
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_DOCX_UNCOMPRESSED_BYTES,
+) -> str:
     """Extract body, table, footnote, and endnote text from a .docx archive."""
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            names = set(zf.namelist())
-            doc_bytes = zf.read("word/document.xml")
-            notes_bytes = [
-                (part, zf.read(part))
-                for part in ("word/footnotes.xml", "word/endnotes.xml")
-                if part in names
-            ]
-    except (zipfile.BadZipFile, KeyError) as exc:
-        raise ValueError("Invalid .docx file: missing word/document.xml") from exc
+    entries = read_docx_entries(
+        raw_bytes,
+        only_parts={"word/document.xml", "word/footnotes.xml", "word/endnotes.xml"},
+        max_uncompressed_bytes=max_uncompressed_bytes,
+    )
+    entry_map = {info.filename: data for info, data in entries}
+    doc_bytes = entry_map["word/document.xml"]
+    notes_bytes = [
+        (part, entry_map[part])
+        for part in ("word/footnotes.xml", "word/endnotes.xml")
+        if part in entry_map
+    ]
 
     validate_xml_bytes(doc_bytes)
     doc_root = ET.fromstring(doc_bytes)
@@ -206,7 +244,12 @@ def _strip_latex_comments(text: str) -> str:
     return re.sub(r"(?<!\\)%[^\n]*", "", text)
 
 
-def extract_text(filename: str, raw_bytes: bytes) -> tuple[str, str]:
+def extract_text(
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    max_docx_uncompressed_bytes: int = DEFAULT_MAX_DOCX_UNCOMPRESSED_BYTES,
+) -> tuple[str, str]:
     """Return (detected_format, extracted_text) for supported paper files."""
     ext = Path(filename or "").suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -214,7 +257,7 @@ def extract_text(filename: str, raw_bytes: bytes) -> tuple[str, str]:
         raise ValueError(f"Unsupported file type '{ext or 'none'}'. Allowed: {allowed}")
 
     if ext == ".docx":
-        text = extract_docx_text(raw_bytes)
+        text = extract_docx_text(raw_bytes, max_uncompressed_bytes=max_docx_uncompressed_bytes)
     elif ext == ".pdf":
         text = extract_pdf_text(raw_bytes)
     else:

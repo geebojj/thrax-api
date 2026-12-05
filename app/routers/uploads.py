@@ -1,7 +1,8 @@
-"""Shared upload validation and extraction helpers for API routers."""
+"""Shared upload validation and non-blocking extraction helpers for API routers."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import HTTPException, UploadFile, status
@@ -22,11 +23,16 @@ async def read_upload_bytes(file: UploadFile, cfg: dict[str, Any]) -> bytes:
 
 
 async def read_and_extract_upload(file: UploadFile, cfg: dict[str, Any]) -> tuple[str, str]:
-    """Validate upload byte size, extract readable text, and enforce max text limit."""
+    """Validate upload byte size, extract readable text off the event loop, and check text length."""
     raw = await read_upload_bytes(file, cfg)
 
     try:
-        fmt, text = extract_text(file.filename or "", raw)
+        fmt, text = await asyncio.to_thread(
+            extract_text,
+            file.filename or "",
+            raw,
+            max_docx_uncompressed_bytes=cfg["max_docx_uncompressed_bytes"],
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

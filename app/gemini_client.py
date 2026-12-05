@@ -97,6 +97,12 @@ def _retry_delay_s(resp: httpx.Response | None, attempt: int, base_delay_s: floa
     return base_delay_s * (2**attempt)
 
 
+def _sanitize_error_detail(text: str, secret: str) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "***")
+    return text
+
+
 async def proofread_chunk(
     client: httpx.AsyncClient,
     *,
@@ -118,6 +124,7 @@ async def proofread_chunk(
     prompt = _build_prompt(
         chunk, fmt, dialect, focus, idx, total, style_rules=style_rules, ignore_terms=ignore_terms
     )
+    headers = {"x-goog-api-key": api_key}
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -129,10 +136,10 @@ async def proofread_chunk(
     resp: httpx.Response | None = None
     for attempt in range(max_retries + 1):
         try:
-            resp = await client.post(url, params={"key": api_key}, json=payload, timeout=60.0)
+            resp = await client.post(url, headers=headers, json=payload, timeout=60.0)
         except httpx.RequestError as exc:
             if attempt >= max_retries:
-                detail = str(exc) or type(exc).__name__
+                detail = _sanitize_error_detail(str(exc) or type(exc).__name__, api_key)
                 raise GeminiTransientError(f"Gemini request failed ({type(exc).__name__}): {detail}") from exc
             await asyncio.sleep(_retry_delay_s(None, attempt, retry_base_delay_s))
             continue
@@ -144,7 +151,7 @@ async def proofread_chunk(
 
     assert resp is not None
     if resp.status_code >= 400:
-        detail = resp.text[:400]
+        detail = _sanitize_error_detail(resp.text[:400], api_key)
         err_cls = GeminiTransientError if resp.status_code in _RETRYABLE_STATUS_CODES else GeminiError
         raise err_cls(f"Gemini API error ({resp.status_code}): {detail}")
 
@@ -199,7 +206,7 @@ async def iter_proofread_chunks(
     async with httpx.AsyncClient(transport=transport) as client:
         for idx, chunk in enumerate(chunks, start=1):
             key = _cache_key(active_model, chunk)
-            cached = cache.get(key) if cache is not None else None
+            cached = await asyncio.to_thread(cache.get, key) if cache is not None else None
             chunk_cached = False
             fallback_triggered = False
 
@@ -232,7 +239,7 @@ async def iter_proofread_chunks(
                     active_model = fallback
                     fallback_triggered = True
                     fb_key = _cache_key(active_model, chunk)
-                    fb_cached = cache.get(fb_key) if cache is not None else None
+                    fb_cached = await asyncio.to_thread(cache.get, fb_key) if cache is not None else None
                     if fb_cached is not None:
                         result = fb_cached
                         chunk_cached = True
@@ -241,7 +248,7 @@ async def iter_proofread_chunks(
                         live_calls += 1
                         result = await proofread_chunk(client, model=active_model, **call_kwargs)
                 if cache is not None and not from_fallback_cache:
-                    cache.set(_cache_key(active_model, chunk), result["summary"], result["issues"])
+                    await asyncio.to_thread(cache.set, _cache_key(active_model, chunk), result["summary"], result["issues"])
 
             chunk_issues: list[dict[str, Any]] = []
             for issue in result["issues"]:

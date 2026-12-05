@@ -1023,6 +1023,11 @@
               <input id="token" type="password" placeholder="Paste API_TOKEN from .env" autocomplete="off" />
               <button id="toggleToken" class="btn btn-sm" type="button">Show</button>
             </div>
+            <label for="byokGeminiKey">Custom Gemini API Key (optional BYOK override)</label>
+            <div style="display:flex; gap:8px; margin-bottom:10px;">
+              <input id="byokGeminiKey" type="password" placeholder="Optional: sends X-Gemini-Key instead of server key" autocomplete="off" />
+              <button id="toggleByokKey" class="btn btn-sm" type="button">Show</button>
+            </div>
             <div id="authCheckStatus" class="sub mono" style="margin-bottom:14px;"></div>
 
             <div class="kicker" style="margin-bottom:6px;">Generated PowerShell CLI Command</div>
@@ -1061,6 +1066,7 @@
   <script>
     const $ = (id) => document.getElementById(id);
     const TOKEN_KEY = "proofread_api_token";
+    const BYOK_KEY = "thrax_byok_gemini_key";
     const PREFS_KEY = "thrax_last_prefs";
     const PRESETS_KEY = "thrax_saved_presets";
     const MODULE_TITLES = {
@@ -1156,6 +1162,15 @@
       const hidden = $("token").type === "password";
       $("token").type = hidden ? "text" : "password";
       $("toggleToken").textContent = hidden ? "Hide" : "Show";
+    });
+    $("byokGeminiKey").value = localStorage.getItem(BYOK_KEY) || "";
+    $("byokGeminiKey").addEventListener("input", () => {
+      localStorage.setItem(BYOK_KEY, $("byokGeminiKey").value.trim());
+    });
+    $("toggleByokKey").addEventListener("click", () => {
+      const hidden = $("byokGeminiKey").type === "password";
+      $("byokGeminiKey").type = hidden ? "text" : "password";
+      $("toggleByokKey").textContent = hidden ? "Hide" : "Show";
     });
 
     function updateRulesSummaryBadge() {
@@ -2298,9 +2313,12 @@
           fd.append("use_cache", $("useCache").checked ? "true" : "false");
           if (styleRules) fd.append("style_rules", styleRules);
           if (ignoreRaw) fd.append("ignore_terms", ignoreRaw);
+          const headers = { Authorization: `Bearer ${token}` };
+          const byok = $("byokGeminiKey").value.trim();
+          if (byok) headers["X-Gemini-Key"] = byok;
           resp = await fetch("/v1/proofread/file/stream", {
             method: "POST",
-            headers: { Authorization: `Bearer ${token}` },
+            headers,
             body: fd,
             signal: proofreadAbort.signal,
           });
@@ -2310,9 +2328,12 @@
           const fmt = $("textFormat").value;
           pendingMeta = { mode: "text", rawText: text, format: fmt };
           const ignoreList = ignoreRaw ? ignoreRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+          const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+          const byok = $("byokGeminiKey").value.trim();
+          if (byok) headers["X-Gemini-Key"] = byok;
           resp = await fetch("/v1/proofread/stream", {
             method: "POST",
-            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({
               text,
               format: fmt,

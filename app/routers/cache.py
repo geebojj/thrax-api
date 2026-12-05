@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends
 
 from app.auth import require_token
@@ -12,20 +14,21 @@ router = APIRouter(prefix="/v1", tags=["Cache Management"], dependencies=[Depend
 
 
 @router.get("/cache", response_model=CacheStatusResponse, summary="Inspect local chunk cache")
-def get_cache_status() -> dict[str, object]:
+async def get_cache_status() -> dict[str, object]:
     """Return local chunk cache status and stored entry count."""
     cfg = get_config()
     cache = get_cache(cfg)
+    entries = await asyncio.to_thread(cache.count) if cache is not None else 0
     return {
         "enabled": cfg["cache_enabled"],
-        "entries": cache.count() if cache is not None else 0,
+        "entries": entries,
     }
 
 
 @router.delete("/cache", response_model=CacheClearResponse, summary="Purge all cached chunks")
-def clear_cache() -> dict[str, int]:
+async def clear_cache() -> dict[str, int]:
     """Clear all locally cached chunk results."""
     cfg = get_config()
     cache = get_cache(cfg)
-    cleared = cache.clear() if cache is not None else 0
+    cleared = await asyncio.to_thread(cache.clear) if cache is not None else 0
     return {"cleared": cleared}

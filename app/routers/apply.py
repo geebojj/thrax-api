@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -44,7 +45,8 @@ async def apply_edits_text(body: ApplyRequest) -> dict[str, object]:
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"Text exceeds limit of {cfg['max_text_chars']} characters.",
         )
-    res = apply_edits_to_text(
+    res = await asyncio.to_thread(
+        apply_edits_to_text,
         body.text,
         [edit.model_dump() for edit in body.edits],
         max_chunk_chars=cfg["max_chunk_chars"],
@@ -86,12 +88,18 @@ async def apply_edits_file(
 
     try:
         if ext == ".docx":
-            patched = apply_edits_to_docx(raw, edit_dicts, max_chunk_chars=cfg["max_chunk_chars"])
+            patched = await asyncio.to_thread(
+                apply_edits_to_docx,
+                raw,
+                edit_dicts,
+                max_chunk_chars=cfg["max_chunk_chars"],
+                max_uncompressed_bytes=cfg["max_docx_uncompressed_bytes"],
+            )
             out_bytes = patched.content
             applied, skipped = patched.applied_count, patched.skipped_count
             media_type = _DOCX_MEDIA_TYPE
         else:
-            source_text = extract_pdf_text(raw) if ext == ".pdf" else decode_text(raw)
+            source_text = await asyncio.to_thread(extract_pdf_text if ext == ".pdf" else decode_text, raw)
             if not source_text.strip():
                 raise ValueError("Document contains no readable text.")
             if len(source_text) > cfg["max_text_chars"]:
@@ -99,7 +107,12 @@ async def apply_edits_file(
                     status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                     detail=f"Extracted text exceeds limit of {cfg['max_text_chars']} characters.",
                 )
-            patched_text = apply_edits_to_text(source_text, edit_dicts, max_chunk_chars=cfg["max_chunk_chars"])
+            patched_text = await asyncio.to_thread(
+                apply_edits_to_text,
+                source_text,
+                edit_dicts,
+                max_chunk_chars=cfg["max_chunk_chars"],
+            )
             out_bytes = patched_text.text.encode("utf-8")
             applied, skipped = patched_text.applied_count, patched_text.skipped_count
             media_type = "text/markdown; charset=utf-8" if ext == ".md" else "text/plain; charset=utf-8"

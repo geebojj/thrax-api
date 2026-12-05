@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, File, UploadFile
 
 from app.auth import require_token
@@ -18,7 +20,7 @@ async def extract_file_preview(file: UploadFile = File(...)) -> dict[str, object
     """Extract and chunk file text locally for inspection without calling Gemini."""
     cfg = get_config()
     fmt, text = await read_and_extract_upload(file, cfg)
-    chunks = chunk_text(text, max_chars=cfg["max_chunk_chars"])
+    chunks = await asyncio.to_thread(chunk_text, text, max_chars=cfg["max_chunk_chars"])
     return {
         "filename": file.filename,
         "format": fmt,

@@ -9,7 +9,12 @@ import zipfile
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from app.extractors import chunk_text, validate_xml_bytes
+from app.extractors import (
+    DEFAULT_MAX_DOCX_UNCOMPRESSED_BYTES,
+    chunk_text,
+    read_docx_entries,
+    validate_xml_bytes,
+)
 
 _WORD_NS_URI = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _SKIP_NOTE_TYPES = {"separator", "continuationSeparator"}
@@ -315,18 +320,11 @@ def apply_edits_to_docx(
     edits: Sequence[Mapping[str, Any]],
     *,
     max_chunk_chars: int = 12000,
+    max_uncompressed_bytes: int = DEFAULT_MAX_DOCX_UNCOMPRESSED_BYTES,
 ) -> DocxPatchResult:
     """Apply non-overlapping edits inside .docx body, tables, footnotes, and endnotes."""
-    try:
-        src_buf = io.BytesIO(raw_bytes)
-        with zipfile.ZipFile(src_buf, "r") as zf:
-            entries = [(info, zf.read(info.filename)) for info in zf.infolist()]
-    except zipfile.BadZipFile as exc:
-        raise ValueError("Invalid .docx file: missing word/document.xml") from exc
-
+    entries = read_docx_entries(raw_bytes, max_uncompressed_bytes=max_uncompressed_bytes)
     entry_map = {info.filename: data for info, data in entries}
-    if "word/document.xml" not in entry_map:
-        raise ValueError("Invalid .docx file: missing word/document.xml")
 
     target_parts = ["word/document.xml"] + [p for p in _DOCX_NOTE_PARTS if p in entry_map]
     for part in target_parts:

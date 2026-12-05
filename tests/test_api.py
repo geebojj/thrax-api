@@ -13,11 +13,19 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app import gemini_client, main
+from app.auth import reset_rate_limiter
 from app.cache import ChunkCache, make_cache_key
 from app.consistency import detect_cross_chunk_consistency, merge_summaries
 from app.extractors import chunk_text, extract_text
 from app.patcher import apply_edits_to_docx, apply_edits_to_text
 from cli import proofread as proofread_cli
+
+
+@pytest.fixture(autouse=True)
+def _clean_rate_limiter():
+    reset_rate_limiter()
+    yield
+    reset_rate_limiter()
 
 
 def _make_docx_bytes(paragraphs: list[str]) -> bytes:
@@ -170,7 +178,8 @@ def test_file_size_limit_enforced(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.anyio
 async def test_gemini_client_parses_mock_http_response():
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["key"] == "fake-key"
+        assert "key" not in request.url.params
+        assert request.headers["x-goog-api-key"] == "fake-key"
         body = {
             "candidates": [
                 {
@@ -1352,3 +1361,118 @@ def test_modular_openapi_tags_health_and_icon_rail_modules(monkeypatch: pytest.M
     html = client.get("/").text
     for mod in ("studio", "export", "inspect", "rules", "cache", "api"):
         assert f'data-module="{mod}"' in html
+
+
+@pytest.mark.anyio
+async def test_gemini_error_redacts_secret_and_docx_zip_bomb_rejected(tmp_path):
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"failed talking with secret-abc-123 at {request.url}", request=request)
+
+    with pytest.raises(gemini_client.GeminiTransientError) as exc_info:
+        await gemini_client.proofread_chunks(
+            ["hello"],
+            api_key="secret-abc-123",
+            model="gemini-3.8-flash",
+            fmt="txt",
+            dialect="en-US",
+            focus="academic",
+            transport=httpx.MockTransport(failing_handler),
+            chunk_delay_s=0.0,
+            max_retries=0,
+        )
+    assert "secret-abc-123" not in str(exc_info.value)
+
+    # Craft a tiny valid .docx exceeding a tight max_docx_uncompressed_bytes cap
+    docx_bytes = _make_docx_bytes(["A" * 5000])
+    with pytest.raises(ValueError, match="safety size limit"):
+        extract_text("bomb.docx", docx_bytes, max_docx_uncompressed_bytes=1024)
+    with pytest.raises(ValueError, match="safety size limit"):
+        apply_edits_to_docx(docx_bytes, [{"original": "A", "suggestion": "B"}], max_uncompressed_bytes=1024)
+
+
+def test_cache_max_entries_pruning_rate_limit_byok_and_security_headers(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    cache = ChunkCache(tmp_path / "bounded.sqlite3", ttl_seconds=60.0, max_entries=2)
+    cache.set("k1", "s1", [])
+    cache.set("k2", "s2", [])
+    cache.set("k3", "s3", [])
+    assert cache.count() == 2
+    assert cache.get("k1") is None
+    assert cache.get("k3") is not None
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("RATE_LIMIT_RPM", "3")
+    monkeypatch.setenv("ALLOW_CLIENT_GEMINI_KEY", "true")
+
+    seen_keys: list[str] = []
+
+    async def fake_proofread_chunks(chunks, **kwargs):
+        seen_keys.append(kwargs["api_key"])
+        return {"chunks_processed": len(chunks), "cache_hits": 0, "issue_count": 0, "summary": "OK", "issues": []}
+
+    monkeypatch.setattr(main, "proofread_chunks", fake_proofread_chunks)
+    client = TestClient(main.app)
+
+    # Security headers & favicon
+    fav = client.get("/favicon.ico")
+    assert fav.status_code == 200
+    assert "image/svg+xml" in fav.headers["content-type"]
+    assert fav.headers["X-Content-Type-Options"] == "nosniff"
+    assert fav.headers["X-Frame-Options"] == "DENY"
+    assert fav.headers["Referrer-Policy"] == "no-referrer"
+
+    # BYOK X-Gemini-Key overrides empty server GEMINI_API_KEY
+    r1 = client.post(
+        "/v1/proofread",
+        headers={"Authorization": "Bearer secret-token", "X-Gemini-Key": "byok-key-1"},
+        json={"text": "Hello world."},
+    )
+    assert r1.status_code == 200
+    assert seen_keys == ["byok-key-1"]
+
+    # Disabling BYOK blocks X-Gemini-Key with 403
+    monkeypatch.setenv("ALLOW_CLIENT_GEMINI_KEY", "false")
+    r2 = client.post(
+        "/v1/proofread",
+        headers={"Authorization": "Bearer secret-token", "X-Gemini-Key": "byok-key-2"},
+        json={"text": "Hello world."},
+    )
+    assert r2.status_code == 403
+
+    # 3rd request allowed, 4th within 60s hits RATE_LIMIT_RPM=3 -> 429
+    monkeypatch.setenv("GEMINI_API_KEY", "server-key")
+    r3 = client.post("/v1/proofread", headers={"Authorization": "Bearer secret-token"}, json={"text": "Hello."})
+    assert r3.status_code == 200
+    r4 = client.post("/v1/proofread", headers={"Authorization": "Bearer secret-token"}, json={"text": "Hello."})
+    assert r4.status_code == 429
+
+
+@pytest.mark.anyio
+async def test_concurrency_cap_returns_429_when_busy(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("MAX_CONCURRENT_PROOFREADS", "1")
+    monkeypatch.setenv("RATE_LIMIT_RPM", "0")
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_proofread_chunks(chunks, **kwargs):
+        started.set()
+        await release.wait()
+        return {"chunks_processed": len(chunks), "cache_hits": 0, "issue_count": 0, "summary": "OK", "issues": []}
+
+    monkeypatch.setattr(main, "proofread_chunks", slow_proofread_chunks)
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        t1 = asyncio.create_task(
+            ac.post("/v1/proofread", headers={"Authorization": "Bearer secret-token"}, json={"text": "One."})
+        )
+        await started.wait()
+        r2 = await ac.post("/v1/proofread", headers={"Authorization": "Bearer secret-token"}, json={"text": "Two."})
+        assert r2.status_code == 429
+        release.set()
+        r1 = await t1
+        assert r1.status_code == 200
