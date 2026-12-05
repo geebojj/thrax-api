@@ -1106,3 +1106,102 @@ def test_ui_includes_stream_progress_and_cli_stream_works(tmp_path, monkeypatch:
     monkeypatch.setattr("sys.argv", ["proofread_cli.py", str(paper), "--stream", "--out", str(out_md)])
     assert proofread_cli.main() == 0
     assert "`Teh`" in out_md.read_text(encoding="utf-8")
+
+
+def test_docx_extracts_and_patches_tables_footnotes_endnotes_and_breaks():
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        "<w:p><w:r><w:t>Body line</w:t><w:br/><w:t>teh detail.</w:t></w:r></w:p>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Table</w:t><w:tab/><w:t>teh metric.</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        "</w:body></w:document>"
+    )
+    footnotes_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:footnote>'
+        '<w:footnote w:id="1"><w:p><w:r><w:t>Footnote were added.</w:t></w:r></w:p></w:footnote>'
+        "</w:footnotes>"
+    )
+    endnotes_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:endnote w:id="1"><w:p><w:r><w:t>Endnote teh check.</w:t></w:r></w:p></w:endnote>'
+        "</w:endnotes>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", doc_xml)
+        zf.writestr("word/footnotes.xml", footnotes_xml)
+        zf.writestr("word/endnotes.xml", endnotes_xml)
+
+    fmt, extracted = extract_text("rich.docx", buf.getvalue())
+    assert fmt == "docx"
+    assert "---" not in extracted
+    assert extracted == (
+        "Body line\nteh detail.\n\n"
+        "Table\tteh metric.\n\n"
+        "Footnote were added.\n\n"
+        "Endnote teh check."
+    )
+
+    patched = apply_edits_to_docx(
+        buf.getvalue(),
+        [
+            {"original": "teh detail", "suggestion": "the detail"},
+            {"original": "teh metric", "suggestion": "the metric"},
+            {"original": "were added", "suggestion": "was added"},
+            {"original": "teh check", "suggestion": "the check"},
+        ],
+    )
+    assert patched.applied_count == 4
+    assert patched.skipped_count == 0
+    _, post = extract_text("rich-revised.docx", patched.content)
+    assert post == (
+        "Body line\nthe detail.\n\n"
+        "Table\tthe metric.\n\n"
+        "Footnote was added.\n\n"
+        "Endnote the check."
+    )
+
+
+def test_pdf_cleans_hyphenation_wrapped_lines_and_repeated_headers():
+    writer = PdfWriter()
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    font_ref = writer._add_object(font)
+
+    page_specs = [
+        ["IEEE Journal 2026", "This paper presents an algorith-", "mic approach.", "1"],
+        ["IEEE Journal 2026", "The system improves", "throughput significantly.", "2"],
+        ["IEEE Journal 2026", "Conclusions are strong.", "3"],
+    ]
+    for lines in page_specs:
+        page = writer.add_blank_page(width=400, height=400)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+        )
+        ops = ["BT /F1 12 Tf"]
+        y = 350
+        for ln in lines:
+            ops.append(f"1 0 0 1 20 {y} Tm ({ln}) Tj")
+            y -= 20
+        ops.append("ET")
+        stream = DecodedStreamObject()
+        stream.set_data(" ".join(ops).encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+
+    buf = io.BytesIO()
+    writer.write(buf)
+    fmt, text = extract_text("journal.pdf", buf.getvalue())
+    assert fmt == "pdf"
+    assert "IEEE Journal 2026" not in text
+    assert "algorithmic approach." in text
+    assert "improves throughput significantly." in text
+    assert "\n1\n" not in text and not text.endswith("\n3")

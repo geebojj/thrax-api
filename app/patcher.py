@@ -9,10 +9,11 @@ import zipfile
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from app.extractors import chunk_text
+from app.extractors import chunk_text, validate_xml_bytes
 
 _WORD_NS_URI = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-_UNSAFE_XML_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_SKIP_NOTE_TYPES = {"separator", "continuationSeparator"}
+_DOCX_NOTE_PARTS = ("word/footnotes.xml", "word/endnotes.xml")
 
 
 @dataclass
@@ -178,15 +179,31 @@ def apply_edits_to_text(
     )
 
 
-def _iter_descendant_t_nodes(node: minidom.Node) -> list[minidom.Element]:
-    """Collect `<w:t>` elements under a paragraph in document order."""
-    out: list[minidom.Element] = []
+def _is_word_elem(node: minidom.Node, local_name: str) -> bool:
+    return (
+        node.nodeType == node.ELEMENT_NODE
+        and node.localName == local_name
+        and node.namespaceURI in (_WORD_NS_URI, None)
+    )
+
+
+def _iter_paragraph_pieces(node: minidom.Node) -> list[tuple[minidom.Element, str]]:
+    """Collect `<w:t>`, `<w:tab>`, and `<w:br>`/`<w:cr>` nodes under a paragraph in document order."""
+    out: list[tuple[minidom.Element, str]] = []
     for child in node.childNodes:
-        if child.nodeType == child.ELEMENT_NODE:
-            if child.localName == "t" and child.namespaceURI in (_WORD_NS_URI, None):
-                out.append(child)
-            else:
-                out.extend(_iter_descendant_t_nodes(child))
+        if child.nodeType != child.ELEMENT_NODE:
+            continue
+        if child.namespaceURI in (_WORD_NS_URI, None):
+            if child.localName == "t":
+                out.append((child, "t"))
+                continue
+            if child.localName == "tab":
+                out.append((child, "tab"))
+                continue
+            if child.localName in ("br", "cr"):
+                out.append((child, "br"))
+                continue
+        out.extend(_iter_paragraph_pieces(child))
     return out
 
 
@@ -208,47 +225,73 @@ def _set_t_text(doc: minidom.Document, t_elem: minidom.Element, text: str) -> No
         t_elem.removeAttribute("xml:space")
 
 
-def _find_body_paragraphs(root: minidom.Element) -> list[minidom.Element]:
-    """Return `<w:p>` direct children of `<w:body>`, matching extract_docx_text."""
-    bodies = root.getElementsByTagNameNS(_WORD_NS_URI, "body")
-    if not bodies:
-        bodies = [el for el in root.getElementsByTagName("w:body")]
+def _collect_minidom_paragraphs(container: minidom.Element) -> list[minidom.Element]:
+    """Collect non-nested `<w:p>` elements under `container` (including table cells)."""
     paragraphs: list[minidom.Element] = []
-    for body in bodies:
-        for child in body.childNodes:
-            if child.nodeType == child.ELEMENT_NODE and child.localName == "p":
-                if child.namespaceURI in (_WORD_NS_URI, None):
-                    paragraphs.append(child)
+
+    def _walk(node: minidom.Node) -> None:
+        for child in node.childNodes:
+            if _is_word_elem(child, "p"):
+                paragraphs.append(child)
+            elif child.nodeType == child.ELEMENT_NODE:
+                _walk(child)
+
+    _walk(container)
     return paragraphs
 
 
-def _build_t_records(t_nodes: list[minidom.Element]) -> tuple[str, list[tuple[minidom.Element, str, int, int]]]:
-    records: list[tuple[minidom.Element, str, int, int]] = []
+def _collect_part_paragraphs(part_name: str, dom_doc: minidom.Document) -> list[minidom.Element]:
+    root = dom_doc.documentElement
+    if part_name == "word/document.xml":
+        bodies = root.getElementsByTagNameNS(_WORD_NS_URI, "body")
+        if not bodies:
+            bodies = list(root.getElementsByTagName("w:body"))
+        paragraphs: list[minidom.Element] = []
+        for body in bodies:
+            paragraphs.extend(_collect_minidom_paragraphs(body))
+        return paragraphs
+
+    paragraphs = []
+    for child in root.childNodes:
+        if child.nodeType != child.ELEMENT_NODE or child.localName not in ("footnote", "endnote"):
+            continue
+        note_type = child.getAttributeNS(_WORD_NS_URI, "type") or child.getAttribute("w:type") or child.getAttribute("type")
+        if note_type in _SKIP_NOTE_TYPES:
+            continue
+        paragraphs.extend(_collect_minidom_paragraphs(child))
+    return paragraphs
+
+
+def _build_piece_records(
+    p_node: minidom.Element,
+) -> tuple[str, list[tuple[minidom.Element, str, str, int, int]]]:
+    records: list[tuple[minidom.Element, str, str, int, int]] = []
     parts: list[str] = []
     pos = 0
-    for elem in t_nodes:
-        txt = _get_t_text(elem)
-        records.append((elem, txt, pos, pos + len(txt)))
+    for elem, kind in _iter_paragraph_pieces(p_node):
+        txt = _get_t_text(elem) if kind == "t" else ("\t" if kind == "tab" else "\n")
+        records.append((elem, kind, txt, pos, pos + len(txt)))
         parts.append(txt)
         pos += len(txt)
     return "".join(parts), records
 
 
-def _apply_span_to_t_nodes(
+def _apply_span_to_paragraph(
     doc: minidom.Document,
-    t_nodes: list[minidom.Element],
+    p_node: minidom.Element,
     start: int,
     end: int,
     replacement: str,
 ) -> None:
-    _, records = _build_t_records(t_nodes)
-    overlapping = [i for i, (_, _, s, e) in enumerate(records) if e > start and s < end]
-    if not overlapping:
+    _, records = _build_piece_records(p_node)
+    overlapping = [i for i, (_, _, _, s, e) in enumerate(records) if e > start and s < end]
+    editable = [i for i in overlapping if records[i][1] == "t"]
+    if not editable:
         return
 
-    first_i, last_i = overlapping[0], overlapping[-1]
-    first_elem, first_txt, first_s, _ = records[first_i]
-    last_elem, last_txt, last_s, _ = records[last_i]
+    first_i, last_i = editable[0], editable[-1]
+    first_elem, _, first_txt, first_s, _ = records[first_i]
+    last_elem, _, last_txt, last_s, _ = records[last_i]
     prefix = first_txt[: max(0, start - first_s)]
     suffix = last_txt[max(0, end - last_s) :]
 
@@ -256,9 +299,15 @@ def _apply_span_to_t_nodes(
         _set_t_text(doc, first_elem, prefix + replacement + suffix)
     else:
         _set_t_text(doc, first_elem, prefix + replacement)
-        for mid_i in overlapping[1:-1]:
+        for mid_i in editable[1:-1]:
             _set_t_text(doc, records[mid_i][0], "")
         _set_t_text(doc, last_elem, suffix)
+
+    # Drop spanned <w:br>/<w:tab> delimiters enclosed inside the replaced span
+    for i in overlapping:
+        elem, kind, _, s, e = records[i]
+        if kind != "t" and s >= start and e <= end and elem.parentNode is not None:
+            elem.parentNode.removeChild(elem)
 
 
 def apply_edits_to_docx(
@@ -267,59 +316,65 @@ def apply_edits_to_docx(
     *,
     max_chunk_chars: int = 12000,
 ) -> DocxPatchResult:
-    """Apply non-overlapping edits inside `word/document.xml` while preserving styling."""
+    """Apply non-overlapping edits inside .docx body, tables, footnotes, and endnotes."""
     try:
         src_buf = io.BytesIO(raw_bytes)
         with zipfile.ZipFile(src_buf, "r") as zf:
-            xml_bytes = zf.read("word/document.xml")
             entries = [(info, zf.read(info.filename)) for info in zf.infolist()]
-    except (zipfile.BadZipFile, KeyError) as exc:
+    except zipfile.BadZipFile as exc:
         raise ValueError("Invalid .docx file: missing word/document.xml") from exc
 
-    if _UNSAFE_XML_DECL_RE.search(xml_bytes):
-        raise ValueError("Unsupported XML declaration in .docx file.")
+    entry_map = {info.filename: data for info, data in entries}
+    if "word/document.xml" not in entry_map:
+        raise ValueError("Invalid .docx file: missing word/document.xml")
+
+    target_parts = ["word/document.xml"] + [p for p in _DOCX_NOTE_PARTS if p in entry_map]
+    for part in target_parts:
+        validate_xml_bytes(entry_map[part])
 
     if not edits:
         return DocxPatchResult(content=raw_bytes, applied_count=0, skipped_count=0, skipped=[])
 
-    doc = minidom.parseString(xml_bytes)
-    para_nodes = _find_body_paragraphs(doc.documentElement)
+    dom_docs = {part: minidom.parseString(entry_map[part]) for part in target_parts}
 
-    # Collect non-empty paragraphs and assign approximate chunk numbers matching chunk_text()
+    # Collect non-empty paragraphs across document/footnotes/endnotes matching extract_docx_text order
     para_states: list[dict[str, Any]] = []
     chunk_no = 1
     current_len = 0
-    for p_node in para_nodes:
-        t_nodes = _iter_descendant_t_nodes(p_node)
-        full_text, _ = _build_t_records(t_nodes)
-        stripped = full_text.strip()
-        if not stripped:
-            continue
+    for part in target_parts:
+        dom_doc = dom_docs[part]
+        for p_node in _collect_part_paragraphs(part, dom_doc):
+            full_text, _ = _build_piece_records(p_node)
+            stripped = full_text.strip()
+            if not stripped:
+                continue
 
-        if len(stripped) > max_chunk_chars:
-            if current_len > 0:
-                chunk_no += 1
-            p_chunk = chunk_no
-            chunk_no += max(1, (len(stripped) - 1) // max_chunk_chars)
-            current_len = 0
-        else:
-            sep = 2 if current_len > 0 else 0
-            if current_len + sep + len(stripped) > max_chunk_chars:
-                chunk_no += 1
-                current_len = len(stripped)
+            if len(stripped) > max_chunk_chars:
+                if current_len > 0:
+                    chunk_no += 1
+                p_chunk = chunk_no
+                chunk_no += max(1, (len(stripped) - 1) // max_chunk_chars)
+                current_len = 0
             else:
-                current_len += sep + len(stripped)
-            p_chunk = chunk_no
+                sep = 2 if current_len > 0 else 0
+                if current_len + sep + len(stripped) > max_chunk_chars:
+                    chunk_no += 1
+                    current_len = len(stripped)
+                else:
+                    current_len += sep + len(stripped)
+                p_chunk = chunk_no
 
-        para_states.append(
-            {
-                "t_nodes": t_nodes,
-                "text": full_text,
-                "chunk": p_chunk,
-                "taken": [],
-                "planned": [],
-            }
-        )
+            para_states.append(
+                {
+                    "part": part,
+                    "doc": dom_doc,
+                    "p_node": p_node,
+                    "text": full_text,
+                    "chunk": p_chunk,
+                    "taken": [],
+                    "planned": [],
+                }
+            )
 
     applied_count = 0
     skipped: list[dict[str, Any]] = []
@@ -364,18 +419,20 @@ def apply_edits_to_docx(
             skipped=skipped,
         )
 
+    modified_parts: set[str] = set()
     for state in para_states:
         if not state["planned"]:
             continue
+        modified_parts.add(state["part"])
         # Apply right-to-left so earlier character offsets in the paragraph stay valid.
         for start, end, replacement in sorted(state["planned"], key=lambda item: item[0], reverse=True):
-            _apply_span_to_t_nodes(doc, state["t_nodes"], start, end, replacement)
+            _apply_span_to_paragraph(state["doc"], state["p_node"], start, end, replacement)
 
-    updated_xml = doc.toxml(encoding="utf-8")
+    updated_xml = {part: dom_docs[part].toxml(encoding="utf-8") for part in modified_parts}
     out_buf = io.BytesIO()
     with zipfile.ZipFile(out_buf, "w") as zf_out:
         for info, data in entries:
-            payload = updated_xml if info.filename == "word/document.xml" else data
+            payload = updated_xml.get(info.filename, data)
             zf_out.writestr(info.filename, payload, compress_type=info.compress_type)
 
     return DocxPatchResult(

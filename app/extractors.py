@@ -12,33 +12,164 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".tex", ".docx", ".pdf"}
-_WORD_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+_WORD_NS_URI = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_WORD_NS = {"w": _WORD_NS_URI}
 _UNSAFE_XML_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_SKIP_NOTE_TYPES = {"separator", "continuationSeparator"}
 
 
-def extract_docx_text(raw_bytes: bytes) -> str:
-    """Extract paragraph text from a .docx archive without external deps."""
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            xml_bytes = zf.read("word/document.xml")
-    except (zipfile.BadZipFile, KeyError) as exc:
-        raise ValueError("Invalid .docx file: missing word/document.xml") from exc
-
+def validate_xml_bytes(xml_bytes: bytes) -> None:
+    """Reject XML containing DOCTYPE or ENTITY declarations."""
     if _UNSAFE_XML_DECL_RE.search(xml_bytes):
         raise ValueError("Unsupported XML declaration in .docx file.")
 
-    root = ET.fromstring(xml_bytes)
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _extract_paragraph_text(para: ET.Element) -> str:
+    """Extract text from a <w:p> element including <w:t>, tabs, and line breaks."""
+    parts: list[str] = []
+    for elem in para.iter():
+        name = _local_name(elem.tag)
+        if name == "t" and elem.text:
+            parts.append(elem.text)
+        elif name == "tab":
+            parts.append("\t")
+        elif name in ("br", "cr"):
+            parts.append("\n")
+    return "".join(parts).strip()
+
+
+def _collect_non_nested_paragraphs(container: ET.Element) -> list[str]:
+    """Collect paragraph strings under `container` (including table cells) without double-counting."""
     paragraphs: list[str] = []
-    for para in root.findall(".//w:body/w:p", _WORD_NS):
-        runs = [node.text for node in para.findall(".//w:t", _WORD_NS) if node.text]
-        line = "".join(runs).strip()
-        if line:
-            paragraphs.append(line)
+
+    def _walk(node: ET.Element) -> None:
+        for child in node:
+            if _local_name(child.tag) == "p":
+                line = _extract_paragraph_text(child)
+                if line:
+                    paragraphs.append(line)
+            else:
+                _walk(child)
+
+    _walk(container)
+    return paragraphs
+
+
+def extract_docx_text(raw_bytes: bytes) -> str:
+    """Extract body, table, footnote, and endnote text from a .docx archive."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            names = set(zf.namelist())
+            doc_bytes = zf.read("word/document.xml")
+            notes_bytes = [
+                (part, zf.read(part))
+                for part in ("word/footnotes.xml", "word/endnotes.xml")
+                if part in names
+            ]
+    except (zipfile.BadZipFile, KeyError) as exc:
+        raise ValueError("Invalid .docx file: missing word/document.xml") from exc
+
+    validate_xml_bytes(doc_bytes)
+    doc_root = ET.fromstring(doc_bytes)
+    paragraphs: list[str] = []
+    body = doc_root.find(".//w:body", _WORD_NS)
+    if body is not None:
+        paragraphs.extend(_collect_non_nested_paragraphs(body))
+
+    for _, raw_note in notes_bytes:
+        validate_xml_bytes(raw_note)
+        note_root = ET.fromstring(raw_note)
+        for note in note_root:
+            if _local_name(note.tag) not in ("footnote", "endnote"):
+                continue
+            note_type = note.attrib.get(f"{{{_WORD_NS_URI}}}type") or note.attrib.get("type")
+            if note_type in _SKIP_NOTE_TYPES:
+                continue
+            paragraphs.extend(_collect_non_nested_paragraphs(note))
+
     return "\n\n".join(paragraphs)
 
 
+def _normalize_header_footer_key(line: str) -> str:
+    return re.sub(r"\d+", "#", line).strip().lower()
+
+
+def _strip_repeated_pdf_headers_footers(pages: list[str]) -> list[str]:
+    """Remove repeated running headers/footers and edge page numbers across multi-page PDFs."""
+    page_lines = [p.splitlines() for p in pages]
+
+    # Strip bare page numbers on top/bottom edges when seen on >=2 pages
+    if len(page_lines) >= 2:
+        edge_num_pages = sum(
+            1
+            for lines in page_lines
+            if lines and (re.fullmatch(r"\s*\d{1,4}\s*", lines[0]) or re.fullmatch(r"\s*\d{1,4}\s*", lines[-1]))
+        )
+        if edge_num_pages >= 2:
+            cleaned_edges: list[list[str]] = []
+            for lines in page_lines:
+                cur = list(lines)
+                if cur and re.fullmatch(r"\s*\d{1,4}\s*", cur[0]):
+                    cur.pop(0)
+                if cur and re.fullmatch(r"\s*\d{1,4}\s*", cur[-1]):
+                    cur.pop()
+                cleaned_edges.append(cur)
+            page_lines = cleaned_edges
+
+    if len(page_lines) >= 3:
+        threshold = max(2, len(page_lines) // 2)
+        first_counts: dict[str, int] = {}
+        last_counts: dict[str, int] = {}
+        for lines in page_lines:
+            non_empty = [ln.strip() for ln in lines if ln.strip()]
+            if not non_empty:
+                continue
+            if len(non_empty[0]) <= 120:
+                fk = _normalize_header_footer_key(non_empty[0])
+                if fk:
+                    first_counts[fk] = first_counts.get(fk, 0) + 1
+            if len(non_empty[-1]) <= 120:
+                lk = _normalize_header_footer_key(non_empty[-1])
+                if lk:
+                    last_counts[lk] = last_counts.get(lk, 0) + 1
+
+        repeated_first = {k for k, c in first_counts.items() if c >= threshold}
+        repeated_last = {k for k, c in last_counts.items() if c >= threshold}
+
+        out_pages: list[str] = []
+        for lines in page_lines:
+            cur = list(lines)
+            while cur and not cur[0].strip():
+                cur.pop(0)
+            while cur and not cur[-1].strip():
+                cur.pop()
+            if cur and len(cur[0].strip()) <= 120 and _normalize_header_footer_key(cur[0]) in repeated_first:
+                cur.pop(0)
+            if cur and len(cur[-1].strip()) <= 120 and _normalize_header_footer_key(cur[-1]) in repeated_last:
+                cur.pop()
+            joined = "\n".join(cur).strip()
+            if joined:
+                out_pages.append(joined)
+        return out_pages
+
+    return ["\n".join(lines).strip() for lines in page_lines if "\n".join(lines).strip()]
+
+
+def _clean_pdf_text(text: str) -> str:
+    """De-hyphenate line wraps and unwrap mid-sentence PDF line breaks."""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = re.sub(r"([A-Za-z]{2,})-[ \t]*\n[ \t]*([a-z]{2,})", r"\1\2", cleaned)
+    cleaned = re.sub(r"(?<=[^\n.!?:;])[ \t]*\n[ \t]*(?=[a-z])", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def extract_pdf_text(raw_bytes: bytes) -> str:
-    """Extract readable page text from a .pdf file."""
+    """Extract readable page text from a .pdf file with hyphenation & header cleanup."""
     try:
         reader = PdfReader(io.BytesIO(raw_bytes))
     except (PdfReadError, ValueError) as exc:
@@ -55,7 +186,11 @@ def extract_pdf_text(raw_bytes: bytes) -> str:
             raise ValueError("Could not extract text from .pdf file.") from exc
         if page_text:
             pages.append(page_text)
-    return "\n\n".join(pages)
+
+    if not pages:
+        return ""
+    cleaned_pages = [_clean_pdf_text(p) for p in _strip_repeated_pdf_headers_footers(pages)]
+    return "\n\n".join(p for p in cleaned_pages if p)
 
 
 def decode_text(raw_bytes: bytes) -> str:
