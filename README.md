@@ -17,8 +17,8 @@ Copy-Item .env.example .env
 ```
 *(Or `uvicorn main:app ...` via the root entrypoint.)*
 
-- Web UI: `http://127.0.0.1:8000/` (instant file preview on drop, live SSE chunk progress bar, saved style presets, chunk caching, side-by-side highlighted narrative, Accept/Dismiss issue cards, live Revised Preview, revised `.docx`/`.tex`/`.md`/`.txt` & `.md` report downloads)
-- Swagger UI: `http://127.0.0.1:8000/docs` (click **Authorize**, enter your `API_TOKEN`, and test endpoints directly)
+- Web UI: `http://127.0.0.1:8000/` (6-icon modular Editorial Proofing Press: Proofread Studio with live SSE progress, Revise & Export redline/clean diff, Document Inspector, Presets & Consistency Ledger, Cache & Models telemetry, and API/CLI Workbench)
+- Swagger UI: `http://127.0.0.1:8000/docs` (grouped by `Proofreading`, `Patch & Export`, `Document Extraction`, `Cache Management`, and `System & UI` — click **Authorize**, enter your `API_TOKEN`, and test endpoints directly)
 
 ## 3. Use from the CLI
 ```powershell

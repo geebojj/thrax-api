@@ -1321,3 +1321,34 @@ async def test_proofread_chunks_and_stream_include_consistency_and_clean_summary
     assert [name for name, _ in events] == ["start", "chunk", "chunk", "consistency", "done"]
     assert events[3][1]["issues"][0]["category"] == "consistency"
     assert events[4][1]["summary"].count("Good prose.") == 1
+
+
+def test_modular_openapi_tags_health_and_icon_rail_modules(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("CACHE_ENABLED", "true")
+
+    client = TestClient(main.app)
+    health_data = client.get("/health").json()
+    assert health_data["status"] == "ok"
+    assert health_data["model"] == "gemini-3.8-flash"
+    assert health_data["fallback_model"] == "gemini-3.5-flash-lite"
+    assert health_data["cache_enabled"] is True
+
+    schema = client.get("/openapi.json").json()
+    tag_names = [t["name"] for t in schema.get("tags", [])]
+    assert tag_names == [
+        "Proofreading",
+        "Patch & Export",
+        "Document Extraction",
+        "Cache Management",
+        "System & UI",
+    ]
+    assert schema["paths"]["/v1/proofread/stream"]["post"]["tags"] == ["Proofreading"]
+    assert schema["paths"]["/v1/apply/file"]["post"]["tags"] == ["Patch & Export"]
+    assert schema["paths"]["/v1/extract"]["post"]["tags"] == ["Document Extraction"]
+    assert schema["paths"]["/v1/cache"]["get"]["tags"] == ["Cache Management"]
+
+    html = client.get("/").text
+    for mod in ("studio", "export", "inspect", "rules", "cache", "api"):
+        assert f'data-module="{mod}"' in html
