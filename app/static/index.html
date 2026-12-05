@@ -300,7 +300,15 @@
       </div>
 
       <details>
-        <summary>Optional: Custom style rules &amp; protected terms</summary>
+        <summary>Optional: Saved presets, style rules &amp; protected terms</summary>
+        <div style="margin-top: 10px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+          <select id="presetSelect" style="flex:1; min-width:180px;">
+            <option value="">-- Custom / Last used --</option>
+          </select>
+          <input id="presetName" type="text" placeholder="Preset name (e.g., IEEE)" style="flex:1; min-width:160px;" />
+          <button id="savePresetBtn" class="btn btn-secondary btn-sm" type="button">Save Preset</button>
+          <button id="deletePresetBtn" class="btn btn-secondary btn-sm" type="button" disabled>Delete</button>
+        </div>
         <div style="margin-top: 10px;">
           <label for="styleRules">Style Rules (optional)</label>
           <textarea id="styleRules" rows="3" placeholder="e.g., Use active voice in Methods. Prefer Oxford commas."></textarea>
@@ -313,6 +321,10 @@
 
       <div class="actions">
         <button id="submitBtn" class="btn btn-primary" type="button">Proofread</button>
+        <label style="display:inline-flex; align-items:center; gap:6px; margin:0; font-weight:500; cursor:pointer;">
+          <input id="useCache" type="checkbox" checked style="width:auto;" /> Use chunk cache
+        </label>
+        <button id="clearCacheBtn" class="btn btn-secondary btn-sm" type="button">Clear Cache</button>
         <span id="statusText" class="sub"></span>
       </div>
     </section>
@@ -374,6 +386,8 @@
   <script>
     const $ = (id) => document.getElementById(id);
     const TOKEN_KEY = "proofread_api_token";
+    const PREFS_KEY = "thrax_last_prefs";
+    const PRESETS_KEY = "thrax_saved_presets";
     let mode = "file";
     let selectedFile = null;
     let previewData = null;
@@ -385,6 +399,126 @@
     let matchedIssueSet = new Set();
     let decisions = {};
     let viewMode = "original";
+
+    function loadJsonStorage(key, fallback) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch {
+        return fallback;
+      }
+    }
+
+    function savePrefs() {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({
+        dialect: $("dialect").value,
+        focus: $("focus").value,
+        textFormat: $("textFormat").value,
+        styleRules: $("styleRules").value,
+        ignoreTerms: $("ignoreTerms").value,
+        useCache: $("useCache").checked,
+      }));
+    }
+
+    function renderPresetSelect(selectedName = "") {
+      const presets = loadJsonStorage(PRESETS_KEY, {});
+      const sel = $("presetSelect");
+      sel.replaceChildren();
+      const baseOpt = document.createElement("option");
+      baseOpt.value = "";
+      baseOpt.textContent = "-- Custom / Last used --";
+      sel.appendChild(baseOpt);
+      Object.keys(presets).sort((a, b) => a.localeCompare(b)).forEach((name) => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        sel.appendChild(opt);
+      });
+      sel.value = selectedName && presets[selectedName] ? selectedName : "";
+      $("deletePresetBtn").disabled = !sel.value;
+    }
+
+    const savedPrefs = loadJsonStorage(PREFS_KEY, null);
+    if (savedPrefs) {
+      if (savedPrefs.dialect) $("dialect").value = savedPrefs.dialect;
+      if (savedPrefs.focus) $("focus").value = savedPrefs.focus;
+      if (savedPrefs.textFormat) $("textFormat").value = savedPrefs.textFormat;
+      if (typeof savedPrefs.styleRules === "string") $("styleRules").value = savedPrefs.styleRules;
+      if (typeof savedPrefs.ignoreTerms === "string") $("ignoreTerms").value = savedPrefs.ignoreTerms;
+      if (typeof savedPrefs.useCache === "boolean") $("useCache").checked = savedPrefs.useCache;
+    }
+    renderPresetSelect();
+
+    ["dialect", "focus", "textFormat", "styleRules", "ignoreTerms", "useCache"].forEach((id) => {
+      $(id).addEventListener("input", savePrefs);
+      $(id).addEventListener("change", savePrefs);
+    });
+
+    $("presetSelect").addEventListener("change", () => {
+      const name = $("presetSelect").value;
+      $("deletePresetBtn").disabled = !name;
+      if (!name) return;
+      const presets = loadJsonStorage(PRESETS_KEY, {});
+      const p = presets[name];
+      if (!p) return;
+      if (p.dialect) $("dialect").value = p.dialect;
+      if (p.focus) $("focus").value = p.focus;
+      $("styleRules").value = p.styleRules || "";
+      $("ignoreTerms").value = p.ignoreTerms || "";
+      $("presetName").value = name;
+      savePrefs();
+    });
+
+    $("savePresetBtn").addEventListener("click", () => {
+      const name = $("presetName").value.trim();
+      if (!name) return showError("Enter a preset name first.");
+      clearError();
+      const presets = loadJsonStorage(PRESETS_KEY, {});
+      presets[name] = {
+        dialect: $("dialect").value,
+        focus: $("focus").value,
+        styleRules: $("styleRules").value,
+        ignoreTerms: $("ignoreTerms").value,
+      };
+      localStorage.setItem(PRESETS_KEY, JSON.stringify(presets));
+      renderPresetSelect(name);
+      savePrefs();
+      $("statusText").textContent = `Saved preset "${name}".`;
+    });
+
+    $("deletePresetBtn").addEventListener("click", () => {
+      const name = $("presetSelect").value;
+      if (!name) return;
+      const presets = loadJsonStorage(PRESETS_KEY, {});
+      delete presets[name];
+      localStorage.setItem(PRESETS_KEY, JSON.stringify(presets));
+      $("presetName").value = "";
+      renderPresetSelect();
+      $("statusText").textContent = `Deleted preset "${name}".`;
+    });
+
+    $("clearCacheBtn").addEventListener("click", async () => {
+      clearError();
+      const token = $("token").value.trim();
+      if (!token) return showError("Enter your API_TOKEN from .env first.");
+      $("clearCacheBtn").disabled = true;
+      try {
+        const resp = await fetch("/v1/cache", {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showError(data.detail || `Cache clear failed (${resp.status}).`);
+          return;
+        }
+        $("statusText").textContent = `Cleared ${data.cleared ?? 0} cached chunk(s).`;
+      } catch (err) {
+        showError(`Network error: ${err.message}`);
+      } finally {
+        $("clearCacheBtn").disabled = false;
+      }
+    });
 
     $("token").value = localStorage.getItem(TOKEN_KEY) || "";
     $("token").addEventListener("input", () => {
@@ -622,6 +756,9 @@
       if (meta.dialect) items.push(`Dialect: ${meta.dialect}`);
       if (meta.focus) items.push(`Focus: ${meta.focus}`);
       if (meta.model_used) items.push(`Model: ${meta.model_used}`);
+      if (typeof meta.cache_hits === "number" && meta.cache_hits > 0) {
+        items.push(`Cached: ${meta.cache_hits}/${meta.chunks_processed ?? meta.cache_hits}`);
+      }
       if (typeof meta.issue_count === "number") items.push(`Issues: ${meta.issue_count}`);
       items.forEach((label) => {
         const s = document.createElement("span");
@@ -1115,6 +1252,7 @@
           fd.append("dialect", $("dialect").value);
           fd.append("focus", $("focus").value);
           fd.append("include_chunks", "true");
+          fd.append("use_cache", $("useCache").checked ? "true" : "false");
           if (styleRules) fd.append("style_rules", styleRules);
           if (ignoreRaw) fd.append("ignore_terms", ignoreRaw);
           resp = await fetch("/v1/proofread/file", {
@@ -1145,6 +1283,7 @@
               style_rules: styleRules || null,
               ignore_terms: ignoreList,
               include_chunks: true,
+              use_cache: $("useCache").checked,
             }),
           });
         }

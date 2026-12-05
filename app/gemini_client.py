@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from app.cache import ChunkCache, make_cache_key
+
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _MAX_RETRY_AFTER_S = 60.0
@@ -169,6 +171,7 @@ async def proofread_chunks(
     style_rules: str | None = None,
     ignore_terms: list[str] | None = None,
     fallback_model: str | None = None,
+    cache: ChunkCache | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     chunk_delay_s: float = 0.4,
     max_retries: int = 3,
@@ -181,29 +184,62 @@ async def proofread_chunks(
     ignored_set = {t.strip().lower() for t in (ignore_terms or []) if t.strip()}
     active_model = model
     fallback = (fallback_model or "").strip() or None
+    cache_hits = 0
+    live_calls = 0
+
+    def _cache_key(target_model: str, chunk_body: str) -> str:
+        return make_cache_key(
+            chunk=chunk_body,
+            model=target_model,
+            fmt=fmt,
+            dialect=dialect,
+            focus=focus,
+            style_rules=style_rules,
+            ignore_terms=ignore_terms,
+        )
 
     async with httpx.AsyncClient(transport=transport) as client:
         for idx, chunk in enumerate(chunks, start=1):
-            call_kwargs = dict(
-                api_key=api_key,
-                chunk=chunk,
-                fmt=fmt,
-                dialect=dialect,
-                focus=focus,
-                idx=idx,
-                total=total,
-                style_rules=style_rules,
-                ignore_terms=ignore_terms,
-                max_retries=max_retries,
-                retry_base_delay_s=retry_base_delay_s,
-            )
-            try:
-                result = await proofread_chunk(client, model=active_model, **call_kwargs)
-            except GeminiTransientError:
-                if not fallback or active_model == fallback:
-                    raise
-                active_model = fallback
-                result = await proofread_chunk(client, model=active_model, **call_kwargs)
+            key = _cache_key(active_model, chunk)
+            cached = cache.get(key) if cache is not None else None
+            if cached is not None:
+                result = cached
+                cache_hits += 1
+            else:
+                if live_calls > 0 and chunk_delay_s > 0:
+                    await asyncio.sleep(chunk_delay_s)
+                call_kwargs = dict(
+                    api_key=api_key,
+                    chunk=chunk,
+                    fmt=fmt,
+                    dialect=dialect,
+                    focus=focus,
+                    idx=idx,
+                    total=total,
+                    style_rules=style_rules,
+                    ignore_terms=ignore_terms,
+                    max_retries=max_retries,
+                    retry_base_delay_s=retry_base_delay_s,
+                )
+                from_fallback_cache = False
+                try:
+                    live_calls += 1
+                    result = await proofread_chunk(client, model=active_model, **call_kwargs)
+                except GeminiTransientError:
+                    if not fallback or active_model == fallback:
+                        raise
+                    active_model = fallback
+                    fb_key = _cache_key(active_model, chunk)
+                    fb_cached = cache.get(fb_key) if cache is not None else None
+                    if fb_cached is not None:
+                        result = fb_cached
+                        cache_hits += 1
+                        from_fallback_cache = True
+                    else:
+                        live_calls += 1
+                        result = await proofread_chunk(client, model=active_model, **call_kwargs)
+                if cache is not None and not from_fallback_cache:
+                    cache.set(_cache_key(active_model, chunk), result["summary"], result["issues"])
             if result["summary"]:
                 summaries.append(result["summary"])
             for issue in result["issues"]:
@@ -211,12 +247,11 @@ async def proofread_chunks(
                     continue
                 issue["chunk"] = idx
                 all_issues.append(issue)
-            if idx < total and chunk_delay_s > 0:
-                await asyncio.sleep(chunk_delay_s)
 
     return {
         "model_used": active_model,
         "chunks_processed": total,
+        "cache_hits": cache_hits,
         "issue_count": len(all_issues),
         "summary": " ".join(summaries),
         "issues": all_issues,

@@ -13,6 +13,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app import gemini_client, main
+from app.cache import ChunkCache, make_cache_key
 from app.extractors import chunk_text, extract_text
 from app.patcher import apply_edits_to_docx, apply_edits_to_text
 from cli import proofread as proofread_cli
@@ -768,3 +769,196 @@ def test_cli_apply_filters_severity_and_writes_revised_file(tmp_path, monkeypatc
     assert sent_edits[0]["original"] == "Teh"
     revised_path = tmp_path / "draft-revised.md"
     assert revised_path.read_bytes() == b"The data was shown."
+
+
+@pytest.mark.anyio
+async def test_chunk_cache_reuses_unchanged_chunks_and_expires(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    db_path = tmp_path / "cache.sqlite3"
+    cache = ChunkCache(db_path, ttl_seconds=60.0)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        prompt = payload["contents"][0]["parts"][0]["text"]
+        calls.append(prompt)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "summary": "Reviewed chunk.",
+                                            "issues": [
+                                                {
+                                                    "original": "teh",
+                                                    "suggestion": "the",
+                                                    "category": "spelling",
+                                                    "severity": "error",
+                                                    "reason": "Typo.",
+                                                }
+                                            ],
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    res1 = await gemini_client.proofread_chunks(
+        ["Chunk one teh.", "Chunk two teh."],
+        api_key="fake-key",
+        model="gemini-3.8-flash",
+        fmt="txt",
+        dialect="en-US",
+        focus="academic",
+        ignore_terms=["FastAPI", "PyTorch"],
+        cache=cache,
+        transport=transport,
+        chunk_delay_s=0.0,
+    )
+    assert len(calls) == 2
+    assert res1["cache_hits"] == 0
+    assert cache.count() == 2
+
+    # Second run: chunk 1 unchanged (even with reordered ignore_terms), chunk 2 modified -> only 1 API call
+    res2 = await gemini_client.proofread_chunks(
+        ["Chunk one teh.", "Chunk two edited teh."],
+        api_key="fake-key",
+        model="gemini-3.8-flash",
+        fmt="txt",
+        dialect="en-US",
+        focus="academic",
+        ignore_terms=["pytorch", "FastAPI"],
+        cache=cache,
+        transport=transport,
+        chunk_delay_s=0.0,
+    )
+    assert len(calls) == 3
+    assert res2["cache_hits"] == 1
+    assert [it["chunk"] for it in res2["issues"]] == [1, 2]
+
+    # TTL expiration removes stale entry
+    k = make_cache_key(
+        chunk="Chunk one teh.",
+        model="gemini-3.8-flash",
+        fmt="txt",
+        dialect="en-US",
+        focus="academic",
+        ignore_terms=["FastAPI", "PyTorch"],
+    )
+    assert cache.get(k) is not None
+    monkeypatch.setattr("app.cache.time.time", lambda: 9_999_999_999.0)
+    assert cache.get(k) is None
+
+
+def test_cache_endpoints_and_ui_presets(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    cache_db = tmp_path / "api_cache.sqlite3"
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("CACHE_ENABLED", "true")
+    monkeypatch.setenv("CACHE_PATH", str(cache_db))
+
+    c = ChunkCache(cache_db)
+    c.set("k1", "Summary.", [])
+
+    client = TestClient(main.app)
+    assert client.get("/v1/cache").status_code == 401
+    assert client.delete("/v1/cache").status_code == 401
+
+    r_get = client.get("/v1/cache", headers={"Authorization": "Bearer secret-token"})
+    assert r_get.status_code == 200
+    assert r_get.json() == {"enabled": True, "entries": 1}
+
+    r_del = client.delete("/v1/cache", headers={"Authorization": "Bearer secret-token"})
+    assert r_del.status_code == 200
+    assert r_del.json() == {"cleared": 1}
+    assert client.get("/v1/cache", headers={"Authorization": "Bearer secret-token"}).json()["entries"] == 0
+
+    seen: list[dict] = []
+
+    async def fake_proofread_chunks(chunks, **kwargs):
+        seen.append(kwargs)
+        return {"chunks_processed": len(chunks), "cache_hits": 0, "issue_count": 0, "summary": "OK", "issues": []}
+
+    monkeypatch.setattr(main, "proofread_chunks", fake_proofread_chunks)
+    client.post(
+        "/v1/proofread",
+        headers={"Authorization": "Bearer secret-token"},
+        json={"text": "Hello world.", "use_cache": False},
+    )
+    assert seen[-1]["cache"] is None
+
+    client.post(
+        "/v1/proofread",
+        headers={"Authorization": "Bearer secret-token"},
+        json={"text": "Hello world.", "use_cache": True},
+    )
+    assert seen[-1]["cache"] is not None
+
+    html = client.get("/").text
+    assert "Save Preset" in html
+    assert "Clear Cache" in html
+    assert "Use chunk cache" in html
+
+
+def test_cli_loads_thrax_config_thraxignore_and_no_cache(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    paper = tmp_path / "paper.md"
+    paper.write_text("Some paper prose.", encoding="utf-8")
+    rules = tmp_path / "ieee.md"
+    rules.write_text("Use IEEE style.", encoding="utf-8")
+    (tmp_path / ".thraxignore").write_text("# Domain acronyms\nCIM-APP\nFastAPI\n", encoding="utf-8")
+    (tmp_path / ".thrax.json").write_text(
+        json.dumps(
+            {
+                "dialect": "en-GB",
+                "focus": "concise",
+                "rules_file": "ieee.md",
+                "ignore_terms": ["PyTorch"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    posted: dict = {}
+
+    class DummyResp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "filename": "paper.md",
+                "format": "md",
+                "dialect": "en-GB",
+                "focus": "concise",
+                "word_count": 3,
+                "chunks_processed": 1,
+                "cache_hits": 0,
+                "issue_count": 0,
+                "summary": "Clean.",
+                "issues": [],
+            }
+
+    def fake_post(url, *, headers, files, data, timeout):
+        posted["data"] = data
+        return DummyResp()
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    monkeypatch.setattr(proofread_cli.httpx, "post", fake_post)
+    monkeypatch.setattr("sys.argv", ["proofread_cli.py", str(paper), "--ignore", "fastapi,JAX", "--no-cache"])
+    rc = proofread_cli.main()
+    assert rc == 0
+    assert posted["data"]["dialect"] == "en-GB"
+    assert posted["data"]["focus"] == "concise"
+    assert posted["data"]["style_rules"] == "Use IEEE style."
+    assert posted["data"]["ignore_terms"] == "PyTorch,CIM-APP,FastAPI,JAX"
+    assert posted["data"]["use_cache"] == "false"

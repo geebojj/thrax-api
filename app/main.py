@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from app.cache import ChunkCache
 from app.extractors import (
     SUPPORTED_EXTENSIONS,
     chunk_text,
@@ -43,6 +44,9 @@ def _config() -> dict[str, Any]:
     max_file_mb = max(1, int(os.getenv("MAX_FILE_MB", "10")))
     max_chunk_chars = max(500, int(os.getenv("MAX_CHUNK_CHARS", "12000")))
     max_text_chars = max(max_chunk_chars, int(os.getenv("MAX_TEXT_CHARS", "300000")))
+    default_cache = str(Path(__file__).resolve().parent.parent / ".thrax_cache.sqlite3")
+    cache_enabled = os.getenv("CACHE_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
+    cache_ttl_hours = max(0.0, float(os.getenv("CACHE_TTL_HOURS", "168")))
     return {
         "api_token": os.getenv("API_TOKEN", "").strip(),
         "gemini_api_key": os.getenv("GEMINI_API_KEY", "").strip(),
@@ -51,7 +55,17 @@ def _config() -> dict[str, Any]:
         "max_file_bytes": max_file_mb * 1024 * 1024,
         "max_chunk_chars": max_chunk_chars,
         "max_text_chars": max_text_chars,
+        "cache_enabled": cache_enabled,
+        "cache_path": os.getenv("CACHE_PATH", "").strip() or default_cache,
+        "cache_ttl_hours": cache_ttl_hours,
     }
+
+
+def _get_cache(cfg: dict[str, Any]) -> ChunkCache | None:
+    if not cfg["cache_enabled"]:
+        return None
+    ttl_s = cfg["cache_ttl_hours"] * 3600.0 if cfg["cache_ttl_hours"] > 0 else None
+    return ChunkCache(cfg["cache_path"], ttl_seconds=ttl_s)
 
 
 def require_token(
@@ -79,6 +93,7 @@ class ProofreadRequest(BaseModel):
     style_rules: str | None = Field(None, max_length=4000, description="Optional custom style rules.")
     ignore_terms: list[str] = Field(default_factory=list, max_length=200, description="Protected terms not to flag.")
     include_chunks: bool = Field(False, description="Include chunked text in response for inline highlighting.")
+    use_cache: bool = Field(True, description="Reuse cached chunk results when unchanged.")
 
 
 class EditItem(BaseModel):
@@ -163,6 +178,7 @@ async def _run_proofread(
     style_rules: str | None = None,
     ignore_terms: list[str] | None = None,
     include_chunks: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     cfg = _config()
     if not cfg["gemini_api_key"]:
@@ -177,6 +193,7 @@ async def _run_proofread(
         )
 
     chunks = chunk_text(text, max_chars=cfg["max_chunk_chars"])
+    cache = _get_cache(cfg) if use_cache else None
     try:
         result = await proofread_chunks(
             chunks,
@@ -188,6 +205,7 @@ async def _run_proofread(
             focus=focus,
             style_rules=style_rules,
             ignore_terms=ignore_terms,
+            cache=cache,
         )
     except GeminiError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
@@ -234,6 +252,26 @@ async def extract_file_preview(file: UploadFile = File(...)) -> dict[str, Any]:
     }
 
 
+@app.get("/v1/cache", dependencies=[Depends(require_token)])
+def get_cache_status() -> dict[str, Any]:
+    """Return local chunk cache status and stored entry count."""
+    cfg = _config()
+    cache = _get_cache(cfg)
+    return {
+        "enabled": cfg["cache_enabled"],
+        "entries": cache.count() if cache is not None else 0,
+    }
+
+
+@app.delete("/v1/cache", dependencies=[Depends(require_token)])
+def clear_cache() -> dict[str, Any]:
+    """Clear all locally cached chunk results."""
+    cfg = _config()
+    cache = _get_cache(cfg)
+    cleared = cache.clear() if cache is not None else 0
+    return {"cleared": cleared}
+
+
 @app.post("/v1/proofread", dependencies=[Depends(require_token)])
 async def proofread_text(body: ProofreadRequest) -> dict[str, Any]:
     cleaned = body.text.strip()
@@ -247,6 +285,7 @@ async def proofread_text(body: ProofreadRequest) -> dict[str, Any]:
         style_rules=body.style_rules,
         ignore_terms=_normalize_ignore_terms(body.ignore_terms),
         include_chunks=body.include_chunks,
+        use_cache=body.use_cache,
     )
 
 
@@ -258,6 +297,7 @@ async def proofread_file(
     style_rules: str | None = Form(None),
     ignore_terms: str = Form(""),
     include_chunks: bool = Form(False),
+    use_cache: bool = Form(True),
 ) -> dict[str, Any]:
     if style_rules is not None and len(style_rules) > 4000:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="style_rules exceeds 4000 characters.")
@@ -271,6 +311,7 @@ async def proofread_file(
         style_rules=style_rules,
         ignore_terms=_normalize_ignore_terms(ignore_terms),
         include_chunks=include_chunks,
+        use_cache=use_cache,
     )
     result["filename"] = file.filename
     return result
